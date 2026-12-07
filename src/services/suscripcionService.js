@@ -3,9 +3,9 @@ const { query } = require("../../db");
 
 const verificarEstadoSuscripcion = async () => {
   try {
-    // La tabla Suscripcion solo tiene la columna "Pagado"
+    // La tabla se creó sin comillas: public.suscripcion (id, pagado)
     const result = await query(
-      `SELECT "Pagado" FROM public."Suscripcion" LIMIT 1`,
+      `SELECT pagado FROM public.suscripcion ORDER BY id LIMIT 1`,
     );
 
     // Si no hay registros, consideramos que no está pagado
