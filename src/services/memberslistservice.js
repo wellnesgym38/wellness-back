@@ -80,6 +80,24 @@ function buildWhereConditions({
 }
 
 // ============================================
+// HELPER: condición de estado del miembro (activo / inactivo)
+// Un miembro está activo en una sucursal si tiene al menos una
+// inscripción vigente (estado = 1 y estado_inscripcion = 'activo').
+// ============================================
+function buildStatusCondition(statusFilter, alias) {
+  const tieneActiva = `EXISTS (
+    SELECT 1 FROM inscripciones i_st
+    WHERE i_st.persona_id = ${alias}.persona_id
+      AND i_st.sucursal_id = ${alias}.sucursal_id
+      AND i_st.estado = 1
+      AND i_st.estado_inscripcion = 'activo'
+  )`;
+  if (statusFilter === "active") return tieneActiva;
+  if (statusFilter === "inactive") return `NOT ${tieneActiva}`;
+  return null;
+}
+
+// ============================================
 // GET MEMBERS (paginado)
 // ============================================
 const getMembers = async (
@@ -109,6 +127,9 @@ const getMembers = async (
       whereConditions.length > 0
         ? `WHERE ${whereConditions.join(" AND ")}`
         : "";
+
+    const statusCondC = buildStatusCondition(statusFilter, "c");
+    const statusCondIc = buildStatusCondition(statusFilter, "ic");
 
     const membersQuery = `
       WITH inscripciones_calculadas AS (
@@ -154,6 +175,7 @@ const getMembers = async (
         FROM candidatas c
         INNER JOIN sucursales su ON c.sucursal_id = su.id
         WHERE c.rn_por_tipo = 1
+        ${statusCondC ? `AND ${statusCondC}` : ""}
         ORDER BY c.persona_id, c.sucursal_id
       )
       SELECT 
@@ -201,8 +223,9 @@ const getMembers = async (
         ${whereClause}
       ),
       PersonasUnicas AS (
-        SELECT DISTINCT persona_id, sucursal_id
-        FROM inscripciones_calculadas
+        SELECT DISTINCT ic.persona_id, ic.sucursal_id
+        FROM inscripciones_calculadas ic
+        ${statusCondIc ? `WHERE ${statusCondIc}` : ""}
       )
       SELECT COUNT(*) AS total_count
       FROM PersonasUnicas
@@ -346,6 +369,8 @@ const getAllMembers = async (
         ? `WHERE ${whereConditions.join(" AND ")}`
         : "";
 
+    const statusCond = buildStatusCondition(statusFilter, "c");
+
     const queryText = `
       WITH inscripciones_calculadas AS (
         SELECT 
@@ -413,6 +438,7 @@ const getAllMembers = async (
         END AS member_status
       FROM candidatas c
       WHERE c.rn_por_tipo = 1
+      ${statusCond ? `AND ${statusCond}` : ""}
       ORDER BY c.nombres, c.apellidos, c.sucursal_id,
                CASE WHEN c.es_activa THEN 0 ELSE 1 END,
                c.tipo_servicio ASC,
