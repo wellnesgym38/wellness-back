@@ -1,6 +1,51 @@
 const jwt = require("jsonwebtoken");
 const db = require("../../db");
 
+// ============================================
+// Caché corta de usuarios autenticados.
+// Antes cada petición consultaba la base para validar la sesión (~170 ms
+// desde Bolivia, y una pantalla hace 5-10 peticiones). Ahora el usuario se
+// guarda 60 s en memoria; si llegan varias peticiones a la vez, comparten
+// una sola consulta. Al cambiar empleados, cajas o sucursales se vacía
+// (ver index.js), así que bajas y cambios de rol se aplican al instante en
+// este servidor y en máximo 60 s en los demás.
+// ============================================
+const CACHE_USUARIOS_MS = 60 * 1000;
+const cacheUsuarios = new Map();
+
+const limpiarCacheUsuarios = () => cacheUsuarios.clear();
+
+const limpiezaCache = setInterval(() => {
+  const ahora = Date.now();
+  for (const [k, e] of cacheUsuarios) {
+    if (e.hasta && e.hasta <= ahora) cacheUsuarios.delete(k);
+  }
+}, CACHE_USUARIOS_MS);
+limpiezaCache.unref();
+
+const usuarioEnCache = (clave, cargar) => {
+  const e = cacheUsuarios.get(clave);
+  if (e) {
+    if (e.promesa) return e.promesa;
+    if (e.hasta > Date.now()) return Promise.resolve(e.valor);
+  }
+  const promesa = cargar().then(
+    (valor) => {
+      cacheUsuarios.set(clave, { valor, hasta: Date.now() + CACHE_USUARIOS_MS });
+      return valor;
+    },
+    (error) => {
+      cacheUsuarios.delete(clave);
+      throw error;
+    }
+  );
+  cacheUsuarios.set(clave, { promesa });
+  return promesa;
+};
+
+// Copia para que ninguna ruta modifique el usuario guardado
+const copiar = (u) => (u ? { ...u, horarios: u.horarios ? [...u.horarios] : u.horarios } : null);
+
 const authenticate = async (req, res, next) => {
   try {
     // 1. Obtener el token del header Authorization
@@ -33,7 +78,9 @@ const authenticate = async (req, res, next) => {
     }
 
     // 4. Verificar y decodificar el token
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const decoded = jwt.verify(token, process.env.JWT_SECRET, {
+      algorithms: ["HS256"],
+    });
 
     if (!decoded || !decoded.id) {
       return res.status(401).json({
@@ -42,11 +89,17 @@ const authenticate = async (req, res, next) => {
       });
     }
 
-    // 5. Verificar si es usuario empleado o cliente
+    // 5. usuarios y usuarios_clientes tienen ids independientes: hay que
+    //    buscar en la tabla que indica el token. Si no, el cliente con id 1
+    //    entraría como el empleado con id 1.
     let user = null;
-    let userType = 'empleado';
-    
-    // Primero buscar en usuarios (empleados)
+    if (!["empleado", "cliente"].includes(decoded.userType)) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid token payload",
+      });
+    }
+
     const userQuery = `
       SELECT 
         u.id as idusuario,
@@ -59,84 +112,83 @@ const authenticate = async (req, res, next) => {
         p.nombres,
         p.apellidos,
         ec.caja_id as idcaja,
-        s.nombre as sucursalNombre
+        s.nombre as "sucursalNombre",
+        s.estado as estado_sucursal,
+        -- Horarios en la misma consulta: antes era una segunda ida a la
+        -- base en CADA petición de recepción (el admin no la hacía)
+        CASE WHEN e.rol = 'admin' THEN '[]'::json ELSE COALESCE(
+          (SELECT json_agg(json_build_object(
+                    'dia_semana', he.dia_semana,
+                    'hora_ingreso', he.hora_ingreso,
+                    'hora_salida', he.hora_salida
+                  ) ORDER BY he.dia_semana)
+             FROM horarios_empleado he
+            WHERE he.empleado_id = e.id),
+          '[]'::json) END as horarios
       FROM usuarios u
       INNER JOIN empleados e ON u.empleado_id = e.id
       INNER JOIN personas p ON e.persona_id = p.id
       LEFT JOIN empleado_caja ec ON e.id = ec.empleado_id AND ec.estado = 1
       LEFT JOIN sucursales s ON e.sucursal_id = s.id
-      WHERE u.id = $1 AND e.estado = 1
+      WHERE u.id = $1 AND e.estado = 1 AND COALESCE(u.estado, 1) = 1
     `;
     
-    const userResult = await db.query(userQuery, [decoded.id]);
-    
-    if (userResult.rows.length === 0) {
-      // Si no es empleado, buscar en usuarios_clientes
-      userType = 'cliente';
-      const clientQuery = `
-        SELECT 
-          uc.id as idusuario,
-          uc.username,
-          'cliente' as rol
-        FROM usuarios_clientes uc
-        WHERE uc.id = $1
-      `;
-      
-      const clientResult = await db.query(clientQuery, [decoded.id]);
-      
-      if (clientResult.rows.length === 0) {
+    if (decoded.userType === "cliente") {
+      const cliente = copiar(
+        await usuarioEnCache(`cliente:${decoded.id}`, async () => {
+          const r = await db.query(
+            // usuarios_clientes solo tiene id, username y password_hash
+            `SELECT uc.id as idusuario, uc.username, 'cliente' as rol
+             FROM usuarios_clientes uc
+             WHERE uc.id = $1`,
+            [decoded.id]
+          );
+          return r.rows[0] || null;
+        })
+      );
+
+      if (!cliente) {
         return res.status(401).json({
           success: false,
           message: "User not found",
         });
       }
-      
-      user = clientResult.rows[0];
-      user.userType = 'cliente';
-      
-      // Para clientes, buscar datos de persona basado en el username
-      const personaQuery = `
-        SELECT 
-          p.id as idpersona,
-          p.nombres,
-          p.apellidos
-        FROM personas p
-        WHERE CONCAT(LOWER(p.nombres), '.', LOWER(p.apellidos)) = LOWER($1)
-        OR CONCAT(LOWER(SPLIT_PART(p.nombres, ' ', 1)), '.', LOWER(p.apellidos)) = LOWER($1)
-      `;
-      
-      const personaResult = await db.query(personaQuery, [user.username]);
-      
-      if (personaResult.rows.length > 0) {
-        user.idpersona = personaResult.rows[0].idpersona;
-        user.nombres = personaResult.rows[0].nombres;
-        user.apellidos = personaResult.rows[0].apellidos;
-      }
+
+      user = cliente;
+      user.userType = "cliente";
     } else {
-      user = userResult.rows[0];
+      const empleado = copiar(
+        await usuarioEnCache(`empleado:${decoded.id}`, async () => {
+          const r = await db.query(userQuery, [decoded.id]);
+          return r.rows[0] || null;
+        })
+      );
+
+      if (
+        !empleado ||
+        (empleado.rol !== "admin" &&
+          empleado.idsucursal &&
+          empleado.estado_sucursal !== 1)
+      ) {
+        return res.status(401).json({
+          success: false,
+          message: "User not found",
+        });
+      }
+
+      user = empleado;
+      delete user.estado_sucursal;
       user.userType = 'empleado';
       
-      // OBTENER HORARIOS DESDE LA NUEVA TABLA horarios_empleado PARA EMPLEADOS
-      if (user.rol !== 'admin') {
-        const horariosQuery = `
-          SELECT dia_semana, hora_ingreso, hora_salida 
-          FROM horarios_empleado 
-          WHERE empleado_id = $1 
-          ORDER BY dia_semana
-        `;
-        
-        const horariosResult = await db.query(horariosQuery, [user.idempleado]);
-        user.horarios = horariosResult.rows;
-        
-        // Asignar horario principal (Lunes a Viernes) para compatibilidad
-        if (user.horarios && user.horarios.length > 0) {
-          const horarioPrincipal = user.horarios.find(h => h.dia_semana === 1) || user.horarios[0];
-          user.hora_ingreso = horarioPrincipal.hora_ingreso;
-          user.hora_salida = horarioPrincipal.hora_salida;
-        }
-      } else {
-        // Admin no necesita horarios
-        user.horarios = [];
+      // Horarios ya vienen en la consulta (admin: lista vacía)
+      user.horarios = user.horarios || [];
+
+      // Asignar horario principal (Lunes a Viernes) para compatibilidad
+      if (user.horarios.length > 0) {
+        const horarioPrincipal =
+          user.horarios.find((h) => h.dia_semana === 1) || user.horarios[0];
+        user.hora_ingreso = horarioPrincipal.hora_ingreso;
+        user.hora_salida = horarioPrincipal.hora_salida;
       }
     }
 
@@ -146,6 +198,18 @@ const authenticate = async (req, res, next) => {
     next();
   } catch (error) {
     console.error("Authentication error:", error);
+
+    const errorDeToken = [
+      "TokenExpiredError",
+      "JsonWebTokenError",
+      "NotBeforeError",
+    ].includes(error.name);
+    if (!errorDeToken) {
+      return res.status(503).json({
+        success: false,
+        message: "No se pudo validar la sesión. Intenta de nuevo.",
+      });
+    }
 
     let errorMessage = "Authentication failed";
     if (error.name === "TokenExpiredError") {
@@ -185,4 +249,5 @@ const authorize = (requiredRoles) => {
 module.exports = {
   authenticate,
   authorize,
+  limpiarCacheUsuarios,
 };

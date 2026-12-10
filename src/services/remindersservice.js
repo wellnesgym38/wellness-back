@@ -14,7 +14,7 @@ const getNewMembers = async (sucursalId) => {
         s.nombre as servicio,
         i.fecha_inicio as "fechaRegistro",
         CONCAT(
-          '¡Bienvenido/a a MUTANT GYM ', p.nombres, '! 🏋️‍♂️ ',
+          '¡Bienvenido/a a WELLNESS GYM ', p.nombres, '! 🏋️‍♂️ ',
           'Estamos emocionados de tenerte en nuestra familia fitness. ',
           'Tu membresía ', s.nombre, ' está activa. ¡Comencemos a entrenar! 🔥'
         ) as mensaje
@@ -79,7 +79,7 @@ const getExpiringMembers = async (sucursalId) => {
         (i.fecha_vencimiento::date - (NOW() AT TIME ZONE 'America/La_Paz')::date) as dias_restantes,
         CONCAT(
           '¡Hola ', p.nombres, '! 👋 ',
-          'Tu membresía ', s.nombre, ' en MUTANT GYM vence el ', 
+          'Tu membresía ', s.nombre, ' en WELLNESS GYM vence el ', 
           TO_CHAR(i.fecha_vencimiento, 'DD/MM/YYYY'), 
           '. ¡Renuévala para seguir entrenando sin interrupciones! 💪'
         ) as mensaje
@@ -131,7 +131,7 @@ const getBirthdayMembers = async (sucursalId) => {
         EXTRACT(YEAR FROM AGE(p.fecha_nacimiento)) as edad,
         CONCAT(
           '¡Feliz Cumpleaños ', p.nombres, '! 🎉🎂 ',
-          'Todo el equipo de MUTANT GYM te deseamos un día lleno de alegría. ',
+          'Todo el equipo de WELLNESS GYM te deseamos un día lleno de alegría. ',
           '¡Que tengas un año espectacular lleno de logros y entrenamientos increíbles! 💪🎈'
         ) as mensaje
       FROM personas p

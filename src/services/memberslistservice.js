@@ -1,5 +1,5 @@
 // server/services/memberslistservice.js
-const { query } = require("../../db");
+const { query, pool } = require("../../db");
 
 // ============================================
 // HELPER: construir WHERE base (reusado por getMembers y getAllMembers)
@@ -28,7 +28,7 @@ function buildWhereConditions({
   }
 
   whereConditions.push(
-    `p.id NOT IN (SELECT persona_id FROM empleados WHERE estado = 1)`
+    `NOT EXISTS (SELECT 1 FROM empleados emp WHERE emp.persona_id = p.id AND emp.estado = 1)`
   );
 
   whereConditions.push(`p.estado = 0`);
@@ -233,8 +233,11 @@ const getMembers = async (
 
     queryParams.push(itemsPerPage, offset);
 
-    const membersResult = await query(membersQuery, queryParams);
-    const countResult = await query(countQuery, queryParams.slice(0, -2));
+    // Lista y total a la vez (antes una después de la otra)
+    const [membersResult, countResult] = await Promise.all([
+      query(membersQuery, queryParams),
+      query(countQuery, queryParams.slice(0, -2)),
+    ]);
 
     const totalCount = parseInt(countResult.rows[0]?.total_count || 0);
 
@@ -552,24 +555,27 @@ const updateInscriptionDates = async (
   expirationDate,
   userContext = {}
 ) => {
+  const { usuarioId, sucursalId } = userContext;
+  const motivo = String(userContext.motivo || "").trim();
+
+  if (!usuarioId) {
+    throw new Error("No se pudo identificar al usuario que realiza el cambio");
+  }
+  if (motivo.length < 5) {
+    const err = new Error("Escribe el motivo del cambio de fechas");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // El cambio y su registro van juntos: si no se puede registrar el
+  // movimiento (con su motivo), tampoco se cambian las fechas.
+  const client = await pool.connect();
   try {
-    const { usuarioId, sucursalId } = userContext;
-
-    if (!usuarioId) {
-      throw new Error(
-        "No se pudo identificar al usuario que realiza el cambio"
-      );
-    }
-
-    console.log("updateInscriptionDates - Buscando inscripción:", {
-      personaId,
-      serviceName,
-      usuarioId,
-      sucursalId,
-    });
+    await client.query("BEGIN");
 
     // 1) Buscar la inscripción (activa o no)
-    const findQuery = `
+    const findResult = await client.query(
+      `
       SELECT 
         i.id, 
         i.persona_id,
@@ -583,25 +589,36 @@ const updateInscriptionDates = async (
       WHERE i.persona_id = $1 AND s.nombre = $2 AND i.estado = 1
       ORDER BY i.id DESC
       LIMIT 1
-    `;
-
-    const findResult = await query(findQuery, [personaId, serviceName]);
+      FOR UPDATE OF i
+      `,
+      [personaId, serviceName]
+    );
 
     if (findResult.rows.length === 0) {
-      throw new Error(
+      const err = new Error(
         `No se encontró inscripción para la persona ${personaId} con el servicio ${serviceName}`
       );
+      err.statusCode = 404;
+      throw err;
     }
 
     const inscripcion = findResult.rows[0];
-
-    // ✅ Ya NO se bloquea por estado_inscripcion
-
     const fechaInicioAnterior = inscripcion.fecha_inicio;
     const fechaVencimientoAnterior = inscripcion.fecha_vencimiento;
 
+    const sucursalMovimiento =
+      inscripcion.sucursal_id || (sucursalId ? Number(sucursalId) : null);
+    if (!sucursalMovimiento) {
+      const err = new Error(
+        "No se pudo registrar el cambio: la inscripción no tiene sucursal"
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+
     // 2) Actualizar fechas
-    const updateQuery = `
+    const result = await client.query(
+      `
       UPDATE inscripciones
       SET fecha_inicio = $1::date, fecha_vencimiento = $2::date
       WHERE id = $3
@@ -609,50 +626,39 @@ const updateInscriptionDates = async (
         id, 
         TO_CHAR(fecha_inicio, 'YYYY-MM-DD') AS fecha_inicio, 
         TO_CHAR(fecha_vencimiento, 'YYYY-MM-DD') AS fecha_vencimiento
-    `;
-
-    const result = await query(updateQuery, [
-      startDate,
-      expirationDate,
-      inscripcion.id,
-    ]);
-
+      `,
+      [startDate, expirationDate, inscripcion.id]
+    );
     const updated = result.rows[0];
 
-    console.log("Inscripción actualizada:", updated);
+    // 3) Registrar movimiento (auditoría) con el motivo
+    const descripcion = [
+      `Cambio de fechas del servicio "${serviceName}"`,
+      `Inicio: ${fechaInicioAnterior || "—"} → ${updated.fecha_inicio}`,
+      `Vencimiento: ${fechaVencimientoAnterior || "—"} → ${updated.fecha_vencimiento}`,
+    ].join(" | ");
 
-    // 3) Registrar movimiento (auditoría)
-    const sucursalMovimiento =
-      inscripcion.sucursal_id || (sucursalId ? Number(sucursalId) : null);
-
-    if (sucursalMovimiento) {
-      const descripcion = [
-        `Cambio de fechas del servicio "${serviceName}"`,
-        `Inicio: ${fechaInicioAnterior || "—"} → ${updated.fecha_inicio}`,
-        `Vencimiento: ${fechaVencimientoAnterior || "—"} → ${updated.fecha_vencimiento}`,
-      ].join(" | ");
-
-      const insertMovQuery = `
-        INSERT INTO movimientos_fechas_inscripcion (
-          inscripcion_id,
-          persona_id,
-          servicio_id,
-          sucursal_id,
-          usuario_id,
-          fecha_inicio_anterior,
-          fecha_inicio_nueva,
-          fecha_vencimiento_anterior,
-          fecha_vencimiento_nueva,
-          descripcion
-        ) VALUES (
-          $1, $2, $3, $4, $5,
-          $6::date, $7::date, $8::date, $9::date,
-          $10
-        )
-        RETURNING id
-      `;
-
-      await query(insertMovQuery, [
+    await client.query(
+      `
+      INSERT INTO movimientos_fechas_inscripcion (
+        inscripcion_id,
+        persona_id,
+        servicio_id,
+        sucursal_id,
+        usuario_id,
+        fecha_inicio_anterior,
+        fecha_inicio_nueva,
+        fecha_vencimiento_anterior,
+        fecha_vencimiento_nueva,
+        descripcion,
+        motivo
+      ) VALUES (
+        $1, $2, $3, $4, $5,
+        $6::date, $7::date, $8::date, $9::date,
+        $10, $11
+      )
+      `,
+      [
         inscripcion.id,
         inscripcion.persona_id,
         inscripcion.servicio_id,
@@ -663,19 +669,21 @@ const updateInscriptionDates = async (
         fechaVencimientoAnterior,
         updated.fecha_vencimiento,
         descripcion,
-      ]);
-    } else {
-      console.warn(
-        "⚠️ No se pudo registrar el movimiento: falta sucursal_id"
-      );
-    }
+        motivo,
+      ]
+    );
 
+    await client.query("COMMIT");
     return updated;
   } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
     console.error("Error en updateInscriptionDates service:", error);
+    if (error.statusCode) throw error;
     throw new Error(
       `Error al actualizar fechas de inscripción: ${error.message}`
     );
+  } finally {
+    client.release();
   }
 };
 

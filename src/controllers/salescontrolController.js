@@ -9,6 +9,9 @@ async function resolveUserSucursalId(req) {
   if (req.user?.idsucursal) {
     return Number(req.user.idsucursal);
   }
+  // Empleado autenticado: el middleware ya trajo su sucursal (el admin
+  // puede no tener). Evita otra ida a la base en cada consulta.
+  if (req.user?.idempleado) return null;
   const empleadoId = req.user?.idempleado || req.user?.empleado_id;
   const usuarioId = req.user?.idusuario || req.user?.id;
 
@@ -37,6 +40,7 @@ async function resolveUserSucursalId(req) {
 }
 
 async function resolveUserEmpleadoId(req) {
+  if (req.user?.idempleado) return Number(req.user.idempleado);
   const usuarioId = req.user?.idusuario || req.user?.id;
   if (!usuarioId) return null;
 
@@ -306,6 +310,24 @@ const getSaleDetails = async (req, res) => {
       return res
         .status(400)
         .json({ error: "ID y tipo de venta son requeridos" });
+    }
+
+    if (!/^\d+$/.test(id) || !["producto", "servicio"].includes(type)) {
+      return res.status(400).json({ error: "Datos de la venta inválidos" });
+    }
+
+    // Recepción solo puede ver el detalle de sus propias ventas, igual que
+    // en el listado
+    if (normalizeRol(req.user?.rol) !== "admin") {
+      const tabla =
+        type === "producto" ? "ventas_productos" : "ventas_servicios";
+      const propia = await query(
+        `SELECT 1 FROM ${tabla} WHERE id = $1::int AND empleado_id = $2::int`,
+        [id, req.user.idempleado]
+      );
+      if (propia.rows.length === 0) {
+        return res.status(404).json({ error: "Venta no encontrada" });
+      }
     }
 
     const details = await salesService.getSaleDetails(id, type);

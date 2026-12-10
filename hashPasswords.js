@@ -5,7 +5,7 @@ const bcrypt = require('bcrypt');
 const pool = new Pool({
   user: 'postgres',        // Reemplaza con tu usuario de PostgreSQL
   host: 'localhost',         // Reemplaza con tu host
-  database: 'Mutant', // Reemplaza con el nombre de tu BD
+  database: 'wellnes', // Reemplaza con el nombre de tu BD
   password: 'Univalle', // Reemplaza con tu contraseña
   port: 5432,                // Reemplaza con tu puerto si es diferente
 });

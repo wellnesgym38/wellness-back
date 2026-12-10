@@ -3,8 +3,18 @@ const membersListService = require("../services/memberslistservice");
 const { query } = require("../../db");
 
 async function resolveUserSucursalId(req) {
+  // El middleware de login ya trae la sucursal del empleado (idsucursal).
+  // Antes se buscaba "sucursal_id", que nunca existe, y se hacía otra
+  // consulta a la base en cada carga de la lista.
+  if (req.user?.idsucursal) {
+    return Number(req.user.idsucursal);
+  }
   if (req.user?.sucursal_id) {
     return Number(req.user.sucursal_id);
+  }
+  // Admin sin sucursal fija: no hace falta consultar
+  if (req.user?.rol === "admin" && req.user?.idempleado) {
+    return null;
   }
 
   const empleadoId = req.user?.idempleado || req.user?.empleado_id;
@@ -226,11 +236,26 @@ const updateInscriptionDates = async (req, res) => {
   try {
     const { id } = req.params;
     const { serviceName, startDate, expirationDate } = req.body;
+    // Motivo obligatorio: queda en el reporte de cambios de fechas
+    const motivo = String(req.body.motivo || "").trim();
 
     if (!serviceName || !startDate || !expirationDate) {
       return res.status(400).json({
         success: false,
         message: "serviceName, startDate y expirationDate son requeridos",
+      });
+    }
+
+    if (motivo.length < 5) {
+      return res.status(400).json({
+        success: false,
+        message: "Escribe el motivo del cambio de fechas (mínimo 5 caracteres)",
+      });
+    }
+    if (motivo.length > 500) {
+      return res.status(400).json({
+        success: false,
+        message: "El motivo no puede tener más de 500 caracteres",
       });
     }
 
@@ -249,7 +274,7 @@ const updateInscriptionDates = async (req, res) => {
       serviceName,
       startDate,
       expirationDate,
-      { usuarioId, sucursalId }
+      { usuarioId, sucursalId, motivo }
     );
 
     res.json({
@@ -260,7 +285,7 @@ const updateInscriptionDates = async (req, res) => {
   } catch (error) {
     console.error("Error en updateInscriptionDates controller:", error);
 
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Error al actualizar fechas",
       error: process.env.NODE_ENV === "development" ? error.stack : undefined,
