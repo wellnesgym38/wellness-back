@@ -24,6 +24,9 @@ app.use(cabecerasSeguras);
 // Orígenes exactos. Se pueden agregar más con CORS_ORIGINS (separados por coma)
 const allowedOrigins = new Set([
   "http://localhost:8080",
+  "https://wellnesgym.netlify.app",
+  "https://wellnessgym.spiderlabsystems.com",
+  "https://wellness-back.onrender.com",
   // Dominios de producción de Wellness: agregarlos con CORS_ORIGINS
   ...(process.env.CORS_ORIGINS || "")
     .split(",")
