@@ -2,54 +2,47 @@ const remindersService = require("../services/remindersservice");
 
 const getNewMembers = async (req, res) => {
   try {
-    const sucursalId = req.params.sucursalId;
-    console.log("Solicitud recibida para /api/reminders/new-members/", sucursalId);
-    const newMembers = await remindersService.getNewMembers(sucursalId);
-    console.log("Nuevos miembros encontrados:", newMembers.length);
-    res.json(newMembers);
+    res.json(await remindersService.getNewMembers(req.params.sucursalId));
   } catch (error) {
     console.error("Error en getNewMembers:", error);
-    res.status(500).json({ 
-      message: "Error al obtener nuevos miembros", 
-      error: error.message 
-    });
+    res.status(500).json({ message: "Error al obtener nuevos miembros" });
   }
 };
 
 const getExpiringMembers = async (req, res) => {
   try {
-    const sucursalId = req.params.sucursalId;
-    console.log("Solicitud recibida para /api/reminders/expiring-members/", sucursalId);
-    const expiringMembers = await remindersService.getExpiringMembers(sucursalId);
-    console.log("Miembros próximos a vencer encontrados:", expiringMembers.length);
-    res.json(expiringMembers);
+    res.json(await remindersService.getExpiringMembers(req.params.sucursalId));
   } catch (error) {
     console.error("Error en getExpiringMembers:", error);
-    res.status(500).json({ 
-      message: "Error al obtener miembros con membresías próximas a vencer", 
-      error: error.message 
+    res.status(500).json({
+      message: "Error al obtener miembros con membresías próximas a vencer",
     });
   }
 };
 
-const getBirthdayMembers = async (req, res) => {
+const marcarEnviado = async (req, res) => {
   try {
-    const sucursalId = req.params.sucursalId;
-    console.log("Solicitud recibida para /api/reminders/birthday-members/", sucursalId);
-    const birthdayMembers = await remindersService.getBirthdayMembers(sucursalId);
-    console.log("Cumpleañeros encontrados:", birthdayMembers.length);
-    res.json(birthdayMembers);
-  } catch (error) {
-    console.error("Error en getBirthdayMembers:", error);
-    res.status(500).json({ 
-      message: "Error al obtener miembros que cumplen años hoy", 
-      error: error.message 
+    const inscripcionId = Number(req.body?.inscripcionId);
+    if (!Number.isInteger(inscripcionId) || inscripcionId <= 0) {
+      return res.status(400).json({ message: "Inscripción inválida" });
+    }
+    const resultado = await remindersService.marcarEnviado({
+      inscripcionId,
+      tipo: req.body?.tipo,
+      sucursalId: req.params.sucursalId,
+      usuarioId: req.user?.idusuario,
     });
+    res.json(resultado);
+  } catch (error) {
+    console.error("Error en marcarEnviado:", error);
+    res
+      .status(error.statusCode || 500)
+      .json({ message: error.statusCode ? error.message : "Error al registrar el envío" });
   }
 };
 
 module.exports = {
   getNewMembers,
   getExpiringMembers,
-  getBirthdayMembers
+  marcarEnviado,
 };

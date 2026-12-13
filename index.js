@@ -94,7 +94,6 @@ const UneteAhoraRoutes = require("./src/routes/UneteAhoraRoutes");
 const Planes = require("./src/routes/PlanesRoutes");
 const sidebarPasswordRoutes = require("./src/routes/sidebarPasswordRoutes");
 const cuponesRoutes = require("./src/routes/cuponesRoutes");
-const zumbaRoutes = require("./src/routes/zumbaRoutes");
 const sucursalesRoutes = require("./src/routes/sucursalesroutes");
 
 
@@ -137,7 +136,6 @@ app.use(
 app.use("/api/planes", Planes);
 app.use("/api/password", soloStaff, sidebarPasswordRoutes);
 app.use("/api/cupones", soloAdmin, cuponesRoutes);
-app.use("/api/zumba", operacion, zumbaRoutes);
 app.use("/api/sucursales", sucursalesRoutes);
 
 // Manejador de errores global

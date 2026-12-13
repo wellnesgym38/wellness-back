@@ -54,7 +54,6 @@ router.get("/pagos-informativos", reportsController.getPagosInformativos);
 // Diferencias en caja QR (apertura/cierre)
 router.get("/diferencias-qr", reportsController.getDiferenciasQr);
 router.patch("/empleados/:id/sueldo", reportsController.actualizarSueldoEmpleado);
-router.get("/zumba", reportsController.getReportesZumba);
 // ============================================
 // MOVIMIENTOS DE FECHAS DE INSCRIPCIÓN
 // ============================================

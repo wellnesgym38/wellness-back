@@ -1,169 +1,170 @@
+// src/services/remindersservice.js
+// Recordatorios por WhatsApp: bienvenida y vencimiento.
+// Cada envío queda registrado en recordatorios_enviados (una vez por
+// inscripción y tipo), así la persona ya no vuelve a aparecer en la lista.
 const { query } = require("../../db");
+const { hoyLaPaz, sumarDias } = require("../utils/fechas");
 
+// Días hacia atrás en los que todavía se puede dar la bienvenida
+const DIAS_BIENVENIDA = 3;
+// Días hacia adelante para avisar del vencimiento
+const DIAS_VENCIMIENTO = 3;
+
+const TIPOS = ["bienvenida", "vencimiento"];
+
+const formatoFecha = (fecha) => {
+  const d = new Date(fecha);
+  const dia = String(d.getUTCDate()).padStart(2, "0");
+  const mes = String(d.getUTCMonth() + 1).padStart(2, "0");
+  return `${dia}/${mes}/${d.getUTCFullYear()}`;
+};
+
+// Bienvenida: primera inscripción de la persona en la sucursal, de los
+// últimos días, a la que todavía no se le envió el mensaje
 const getNewMembers = async (sucursalId) => {
-  try {
-    // Obtener miembros que se registraron hoy en la sucursal específica
-    // Usando la zona horaria de Bolivia (America/La_Paz)
-    console.log("Buscando nuevos miembros para hoy en sucursal:", sucursalId);
-    
-    const result = await query(`
-      SELECT DISTINCT ON (p.id, s.id)
-        p.id,
-        CONCAT(p.nombres, ' ', p.apellidos) as nombre,
-        p.telefono,
-        s.nombre as servicio,
-        i.fecha_inicio as "fechaRegistro",
-        CONCAT(
-          '¡Bienvenido/a a WELLNESS GYM ', p.nombres, '! 🏋️‍♂️ ',
-          'Estamos emocionados de tenerte en nuestra familia fitness. ',
-          'Tu membresía ', s.nombre, ' está activa. ¡Comencemos a entrenar! 🔥'
-        ) as mensaje
-      FROM personas p
-      INNER JOIN inscripciones i ON p.id = i.persona_id
-      INNER JOIN servicios s ON i.servicio_id = s.id
-      WHERE i.fecha_inicio::date = (NOW() AT TIME ZONE 'America/La_Paz')::date
-      AND i.estado = 1
-      AND i.sucursal_id = $1
-      ORDER BY p.id, s.id, i.fecha_inicio DESC
-    `, [sucursalId]);
+  const hoy = hoyLaPaz();
+  const desde = sumarDias(hoy, -(DIAS_BIENVENIDA - 1));
 
-    console.log("Nuevos miembros encontrados:", result.rows.length);
-    
-    if (result.rows.length === 0) {
-      // Si no encontramos resultados, hacemos una consulta de prueba
-      // para verificar qué datos existen en la tabla
-      const testResult = await query(`
-        SELECT 
-          p.id,
-          CONCAT(p.nombres, ' ', p.apellidos) as nombre,
-          i.fecha_inicio,
-          i.sucursal_id,
-          i.estado
-        FROM personas p
-        INNER JOIN inscripciones i ON p.id = i.persona_id
-        WHERE i.fecha_inicio >= (CURRENT_DATE AT TIME ZONE 'America/La_Paz') - INTERVAL '7 days'
-        ORDER BY i.fecha_inicio DESC
-        LIMIT 10
-      `);
-      
-      console.log("Datos de prueba (últimos 7 días):", testResult.rows);
-    }
-    
-    return result.rows.map((row, index) => ({
-      id: `${row.id}_${index}`, // ID único para React
-      personaId: row.id, // ID original de la persona
-      nombre: row.nombre,
-      telefono: row.telefono,
-      servicio: row.servicio,
-      fechaRegistro: new Date(row.fechaRegistro).toLocaleDateString('es-ES'),
-      mensaje: row.mensaje
+  const result = await query(
+    `
+    SELECT
+      i.id AS "inscripcionId",
+      p.id AS "personaId",
+      p.nombres,
+      CONCAT(p.nombres, ' ', p.apellidos) AS nombre,
+      p.telefono,
+      s.nombre AS servicio,
+      i.fecha_inicio AS "fechaInicio"
+    FROM inscripciones i
+    INNER JOIN personas p ON p.id = i.persona_id
+    INNER JOIN servicios s ON s.id = i.servicio_id
+    WHERE i.sucursal_id = $1
+      AND i.estado = 1
+      AND i.fecha_inicio BETWEEN $2::date AND $3::date
+      AND NOT EXISTS (
+        SELECT 1 FROM inscripciones i2
+        WHERE i2.persona_id = i.persona_id
+          AND i2.sucursal_id = i.sucursal_id
+          AND i2.fecha_inicio < i.fecha_inicio
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM recordatorios_enviados r
+        WHERE r.persona_id = i.persona_id
+          AND r.sucursal_id = i.sucursal_id
+          AND r.tipo = 'bienvenida'
+      )
+    ORDER BY i.fecha_inicio DESC, p.nombres
+    `,
+    [sucursalId, desde, hoy]
+  );
+
+  // Una sola bienvenida por persona aunque se inscriba a varios servicios
+  const vistos = new Set();
+  return result.rows
+    .filter((r) => !vistos.has(r.personaId) && vistos.add(r.personaId))
+    .map((r) => ({
+      id: `bienvenida_${r.inscripcionId}`,
+      inscripcionId: r.inscripcionId,
+      personaId: r.personaId,
+      nombre: r.nombre,
+      telefono: r.telefono || "",
+      servicio: r.servicio,
+      fechaRegistro: formatoFecha(r.fechaInicio),
+      mensaje:
+        `¡Bienvenido/a a WELLNESS GYM ${r.nombres}! 🏋️‍♂️ ` +
+        `Estamos emocionados de tenerte en nuestra familia fitness. ` +
+        `Tu membresía ${r.servicio} está activa. ¡Comencemos a entrenar! 🔥`,
     }));
-  } catch (error) {
-    console.error("Error en getNewMembers service:", error);
-    throw error;
-  }
 };
 
+// Vencimiento: inscripciones activas que vencen en los próximos días, que
+// no fueron renovadas y a las que todavía no se les avisó
 const getExpiringMembers = async (sucursalId) => {
-  try {
-    // Obtener miembros cuyas membresías vencen en los próximos 3 días en la sucursal específica
-    console.log("Buscando miembros próximos a vencer en sucursal:", sucursalId);
-    
-    const result = await query(`
-      SELECT DISTINCT ON (p.id, s.id)
-        p.id,
-        CONCAT(p.nombres, ' ', p.apellidos) as nombre,
-        p.telefono,
-        s.nombre as servicio,
-        i.fecha_vencimiento as "fechaVencimiento",
-        (i.fecha_vencimiento::date - (NOW() AT TIME ZONE 'America/La_Paz')::date) as dias_restantes,
-        CONCAT(
-          '¡Hola ', p.nombres, '! 👋 ',
-          'Tu membresía ', s.nombre, ' en WELLNESS GYM vence el ', 
-          TO_CHAR(i.fecha_vencimiento, 'DD/MM/YYYY'), 
-          '. ¡Renuévala para seguir entrenando sin interrupciones! 💪'
-        ) as mensaje
-      FROM personas p
-      INNER JOIN inscripciones i ON p.id = i.persona_id
-      INNER JOIN servicios s ON i.servicio_id = s.id
-      WHERE i.fecha_vencimiento::date BETWEEN (NOW() AT TIME ZONE 'America/La_Paz')::date
-        AND ((NOW() AT TIME ZONE 'America/La_Paz')::date + INTERVAL '3 days')
-      AND i.estado = 1
-      AND i.sucursal_id = $1
-      ORDER BY p.id, s.id, i.fecha_vencimiento ASC
-    `, [sucursalId]);
+  const hoy = hoyLaPaz();
+  const hasta = sumarDias(hoy, DIAS_VENCIMIENTO);
 
-    console.log("Miembros próximos a vencer encontrados:", result.rows.length);
-    
-    return result.rows.map((row, index) => ({
-      id: `${row.id}_${index}_expiring`, // ID único para React
-      personaId: row.id, // ID original de la persona
-      nombre: row.nombre,
-      telefono: row.telefono,
-      servicio: row.servicio,
-      fechaVencimiento: new Date(row.fechaVencimiento).toLocaleDateString('es-ES'),
-      diasRestantes: parseInt(row.dias_restantes),
-      mensaje: row.mensaje
-    }));
-  } catch (error) {
-    console.error("Error en getExpiringMembers service:", error);
-    throw error;
-  }
+  const result = await query(
+    `
+    SELECT
+      i.id AS "inscripcionId",
+      p.id AS "personaId",
+      p.nombres,
+      CONCAT(p.nombres, ' ', p.apellidos) AS nombre,
+      p.telefono,
+      s.nombre AS servicio,
+      i.fecha_vencimiento AS "fechaVencimiento",
+      (i.fecha_vencimiento - $2::date) AS "diasRestantes"
+    FROM inscripciones i
+    INNER JOIN personas p ON p.id = i.persona_id
+    INNER JOIN servicios s ON s.id = i.servicio_id
+    WHERE i.sucursal_id = $1
+      AND i.estado = 1
+      AND i.fecha_vencimiento BETWEEN $2::date AND $3::date
+      AND NOT EXISTS (
+        SELECT 1 FROM inscripciones i2
+        WHERE i2.persona_id = i.persona_id
+          AND i2.servicio_id = i.servicio_id
+          AND i2.estado = 1
+          AND i2.fecha_vencimiento > i.fecha_vencimiento
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM recordatorios_enviados r
+        WHERE r.inscripcion_id = i.id AND r.tipo = 'vencimiento'
+      )
+    ORDER BY i.fecha_vencimiento, p.nombres
+    `,
+    [sucursalId, hoy, hasta]
+  );
+
+  return result.rows.map((r) => ({
+    id: `vencimiento_${r.inscripcionId}`,
+    inscripcionId: r.inscripcionId,
+    personaId: r.personaId,
+    nombre: r.nombre,
+    telefono: r.telefono || "",
+    servicio: r.servicio,
+    fechaVencimiento: formatoFecha(r.fechaVencimiento),
+    diasRestantes: Number(r.diasRestantes),
+    mensaje:
+      `¡Hola ${r.nombres}! 👋 Tu membresía ${r.servicio} en WELLNESS GYM ` +
+      `vence el ${formatoFecha(r.fechaVencimiento)}. ` +
+      `¡Renuévala para seguir entrenando sin interrupciones! 💪`,
+  }));
 };
 
-const getBirthdayMembers = async (sucursalId) => {
-  try {
-    // Obtener miembros que cumplen años hoy en la sucursal específica
-    // Usando la fecha actual en la zona horaria de Bolivia
-    const now = new Date(new Date().toLocaleString("en-US", {timeZone: "America/La_Paz"}));
-    const day = now.getDate();
-    const month = now.getMonth() + 1;
-    
-    console.log("Buscando cumpleañeros para el día:", day, "mes:", month, "en sucursal:", sucursalId);
-    
-    const result = await query(`
-      SELECT DISTINCT ON (p.id)
-        p.id,
-        CONCAT(p.nombres, ' ', p.apellidos) as nombre,
-        p.telefono,
-        s.nombre as servicio,
-        p.fecha_nacimiento as "fechaNacimiento",
-        EXTRACT(YEAR FROM AGE(p.fecha_nacimiento)) as edad,
-        CONCAT(
-          '¡Feliz Cumpleaños ', p.nombres, '! 🎉🎂 ',
-          'Todo el equipo de WELLNESS GYM te deseamos un día lleno de alegría. ',
-          '¡Que tengas un año espectacular lleno de logros y entrenamientos increíbles! 💪🎈'
-        ) as mensaje
-      FROM personas p
-      INNER JOIN inscripciones i ON p.id = i.persona_id
-      INNER JOIN servicios s ON i.servicio_id = s.id
-      WHERE EXTRACT(MONTH FROM p.fecha_nacimiento) = $1
-      AND EXTRACT(DAY FROM p.fecha_nacimiento) = $2
-      AND i.estado = 1
-      AND i.sucursal_id = $3
-      ORDER BY p.id, p.nombres ASC
-    `, [month, day, sucursalId]);
-
-    console.log("Cumpleañeros encontrados:", result.rows.length);
-    
-    return result.rows.map((row, index) => ({
-      id: `${row.id}_${index}_birthday`, // ID único para React
-      personaId: row.id, // ID original de la persona
-      nombre: row.nombre,
-      telefono: row.telefono,
-      servicio: row.servicio,
-      fechaNacimiento: new Date(row.fechaNacimiento).toLocaleDateString('es-ES'),
-      edad: parseInt(row.edad),
-      mensaje: row.mensaje
-    }));
-  } catch (error) {
-    console.error("Error en getBirthdayMembers service:", error);
+// Registra que se envió el recordatorio (si ya estaba, no hace nada)
+const marcarEnviado = async ({ inscripcionId, tipo, sucursalId, usuarioId }) => {
+  if (!TIPOS.includes(tipo)) {
+    const error = new Error("Tipo de recordatorio inválido");
+    error.statusCode = 400;
     throw error;
   }
+
+  const insc = await query(
+    `SELECT id, persona_id, sucursal_id FROM inscripciones WHERE id = $1`,
+    [inscripcionId]
+  );
+  const fila = insc.rows[0];
+  if (!fila || Number(fila.sucursal_id) !== Number(sucursalId)) {
+    const error = new Error("La inscripción no pertenece a esta sucursal");
+    error.statusCode = 404;
+    throw error;
+  }
+
+  await query(
+    `
+    INSERT INTO recordatorios_enviados
+      (inscripcion_id, persona_id, sucursal_id, tipo, usuario_id)
+    VALUES ($1, $2, $3, $4, $5)
+    ON CONFLICT (inscripcion_id, tipo) DO NOTHING
+    `,
+    [fila.id, fila.persona_id, fila.sucursal_id, tipo, usuarioId || null]
+  );
+  return { success: true };
 };
 
 module.exports = {
   getNewMembers,
   getExpiringMembers,
-  getBirthdayMembers
+  marcarEnviado,
 };
