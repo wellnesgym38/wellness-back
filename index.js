@@ -12,6 +12,7 @@ const {
 const { limpiarCacheUsuarios } = require("./src/middleware/loginmiddleware");
 const {
   startInscripcionesCron,
+  estadosAlDiaMiddleware,
 } = require("./src/jobs/updateInscripcionesEstados");
 
 const app = express();
@@ -73,6 +74,10 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// Estados de inscripciones al día (la primera petición de cada día los
+// recalcula: Render duerme el servidor y el cron de madrugada se pierde)
+app.use("/api", estadosAlDiaMiddleware);
 
 // Rutas
 const loginRoutes = require("./src/routes/loginroutes");

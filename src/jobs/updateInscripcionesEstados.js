@@ -1,156 +1,158 @@
 const cron = require("node-cron");
 const { pool } = require("../../db");
+const { hoyLaPaz } = require("../utils/fechas");
 
 // ============================================
-// CRON JOB: Actualizar estados de inscripciones
+// ESTADOS DE INSCRIPCIONES (activo / inactivo)
 // ============================================
-// Se ejecuta todos los días a las 01:00 AM (hora America/La_Paz).
+// Una inscripción está ACTIVA solo si se cumplen las tres cosas:
+//   - ya empezó        (fecha_inicio <= HOY)
+//   - no venció        (fecha_vencimiento >= HOY)
+//   - le quedan ingresos (ingresos_disponibles NULL = ilimitado, o > 0)
+// Si falla cualquiera → INACTIVA, sin importar las otras.
 //
-// Reglas:
-//   1. Inscripciones con estado_inscripcion='inactivo' cuya fecha_inicio <= HOY
-//      → pasan a 'activo' (eran futuras y ya comenzaron).
-//   2. Inscripciones con estado_inscripcion='activo' cuya fecha_vencimiento < HOY
-//      → pasan a 'inactivo' (vencieron ayer o antes).
-//   3. Inscripciones con ingresos_disponibles = 0
-//      → pasan a 'inactivo' (sin importar fechas).
+// Excepción: una inscripción reemplazada por otra más nueva del mismo tipo
+// (que está vigente) no se reactiva aunque sus fechas sigan vigentes.
 //
-// Notas:
-//   - Solo se tocan inscripciones con estado (fila) = 1 (activas en el sistema).
-//     Las eliminadas (estado=0 o estado=2) se ignoran.
-//   - Se usa TIMEZONE('America/La_Paz', NOW()) para la fecha "hoy" real.
+// Cuándo se recalcula:
+//   - Al arrancar el servidor.
+//   - Con la primera petición de cada día (Render duerme el servidor y el
+//     cron de madrugada no siempre corre).
+//   - Cron cada hora, por si el servidor sigue despierto al cambiar el día.
+//   - Al cambiar las fechas de una inscripción (memberslistservice).
+//
+// Solo se tocan filas con estado = 1 (las eliminadas se ignoran).
 // ============================================
 
-const ESTADO_INSCRIPCION_FILA = 1; // estado (SMALLINT) de la fila
-const CRON_EXPRESSION = "0 1 * * *"; // 01:00 AM todos los días
+const ESTADO_INSCRIPCION_FILA = 1;
+const CRON_EXPRESSION = "5 * * * *"; // minuto 5 de cada hora
 const TIMEZONE = "America/La_Paz";
 
-async function actualizarEstadosInscripciones() {
-  const client = await pool.connect();
-  const inicio = new Date();
+// Condición SQL de "vigente" para una inscripción con alias `i` y la fecha
+// de hoy en el parámetro `$hoy`.
+const condicionVigente = (hoy) => `(
+  i.fecha_inicio <= ${hoy}
+  AND i.fecha_vencimiento >= ${hoy}
+  AND (i.ingresos_disponibles IS NULL OR i.ingresos_disponibles > 0)
+)`;
 
-  console.log(
-    `\n⏰ [${inicio.toISOString()}] Iniciando actualización de estados de inscripciones...`
+async function actualizarEstadosInscripciones(db = pool) {
+  const inicio = Date.now();
+  const hoy = hoyLaPaz();
+
+  // 1. Activas que ya no deberían estarlo: vencidas, sin ingresos o que
+  //    todavía no empiezan (p. ej. si les movieron la fecha de inicio).
+  const inactivadas = await db.query(
+    `
+    UPDATE inscripciones i
+    SET estado_inscripcion = 'inactivo'
+    WHERE i.estado = $1
+      AND i.estado_inscripcion = 'activo'
+      AND NOT ${condicionVigente("$2::date")}
+    RETURNING i.id
+    `,
+    [ESTADO_INSCRIPCION_FILA, hoy]
   );
 
-  try {
-    await client.query("BEGIN");
-
-    // ============================================
-    // 1. Futuras → Activas (fecha_inicio <= HOY)
-    // ============================================
-    const futurasActivar = await client.query(
-      `
-      UPDATE inscripciones
-      SET estado_inscripcion = 'activo'
-      WHERE estado = $1
-        AND estado_inscripcion = 'inactivo'
-        AND fecha_inicio <= TIMEZONE($2, NOW())::date
-        AND fecha_vencimiento >= TIMEZONE($2, NOW())::date
-        AND (ingresos_disponibles IS NULL OR ingresos_disponibles > 0)
-      RETURNING id, persona_id, servicio_id, fecha_inicio, fecha_vencimiento
+  // 2. Inactivas que sí están vigentes: futuras que ya comenzaron o a las
+  //    que les ampliaron la fecha de vencimiento (permisos / reposición).
+  //    No se reactiva una que fue reemplazada por otra más nueva del mismo
+  //    tipo de servicio que está vigente.
+  const activadas = await db.query(
+    `
+    UPDATE inscripciones i
+    SET estado_inscripcion = 'activo'
+    FROM servicios s
+    WHERE s.id = i.servicio_id
+      AND i.estado = $1
+      AND (i.estado_inscripcion IS NULL OR i.estado_inscripcion <> 'activo')
+      AND ${condicionVigente("$2::date")}
+      AND NOT EXISTS (
+        SELECT 1
+        FROM inscripciones i2
+        INNER JOIN servicios s2 ON s2.id = i2.servicio_id
+        WHERE i2.persona_id = i.persona_id
+          AND i2.id > i.id
+          AND i2.estado = $1
+          AND s2.tipo_servicio_id IS NOT DISTINCT FROM s.tipo_servicio_id
+          AND (i2.sucursal_id = i.sucursal_id OR s2.multisucursal = TRUE)
+          AND i2.fecha_inicio <= $2::date
+          AND i2.fecha_vencimiento >= $2::date
+      )
+    RETURNING i.id
     `,
-      [ESTADO_INSCRIPCION_FILA, TIMEZONE]
-    );
+    [ESTADO_INSCRIPCION_FILA, hoy]
+  );
 
+  const total = inactivadas.rowCount + activadas.rowCount;
+  if (total > 0) {
     console.log(
-      `   ✅ Futuras → Activas: ${futurasActivar.rowCount} inscripción(es)`
+      `⏰ Estados de inscripciones (${hoy}): ${inactivadas.rowCount} inactivada(s), ${activadas.rowCount} activada(s) en ${Date.now() - inicio}ms`
     );
-    if (futurasActivar.rowCount > 0) {
-      futurasActivar.rows.forEach((r) => {
-        console.log(
-          `      • id=${r.id} persona=${r.persona_id} servicio=${r.servicio_id} inicio=${r.fecha_inicio}`
-        );
-      });
-    }
-
-    // ============================================
-    // 2. Activas → Inactivas (vencidas)
-    // ============================================
-    const vencidasInactivar = await client.query(
-      `
-      UPDATE inscripciones
-      SET estado_inscripcion = 'inactivo'
-      WHERE estado = $1
-        AND estado_inscripcion = 'activo'
-        AND fecha_vencimiento < TIMEZONE($2, NOW())::date
-      RETURNING id, persona_id, servicio_id, fecha_vencimiento
-    `,
-      [ESTADO_INSCRIPCION_FILA, TIMEZONE]
-    );
-
-    console.log(
-      `   ✅ Activas → Inactivas (vencidas): ${vencidasInactivar.rowCount} inscripción(es)`
-    );
-    if (vencidasInactivar.rowCount > 0) {
-      vencidasInactivar.rows.forEach((r) => {
-        console.log(
-          `      • id=${r.id} persona=${r.persona_id} servicio=${r.servicio_id} venció=${r.fecha_vencimiento}`
-        );
-      });
-    }
-
-    // ============================================
-    // 3. Sin ingresos → Inactivas
-    // ============================================
-    const sinIngresosInactivar = await client.query(
-      `
-      UPDATE inscripciones
-      SET estado_inscripcion = 'inactivo'
-      WHERE estado = $1
-        AND estado_inscripcion = 'activo'
-        AND ingresos_disponibles IS NOT NULL
-        AND ingresos_disponibles = 0
-      RETURNING id, persona_id, servicio_id, ingresos_disponibles
-    `,
-      [ESTADO_INSCRIPCION_FILA]
-    );
-
-    console.log(
-      `   ✅ Sin ingresos → Inactivas: ${sinIngresosInactivar.rowCount} inscripción(es)`
-    );
-    if (sinIngresosInactivar.rowCount > 0) {
-      sinIngresosInactivar.rows.forEach((r) => {
-        console.log(
-          `      • id=${r.id} persona=${r.persona_id} servicio=${r.servicio_id} ingresos=0`
-        );
-      });
-    }
-
-    await client.query("COMMIT");
-
-    const fin = new Date();
-    const duracionMs = fin - inicio;
-    console.log(
-      `✅ Actualización completada en ${duracionMs}ms. Total cambios: ${
-        futurasActivar.rowCount +
-        vencidasInactivar.rowCount +
-        sinIngresosInactivar.rowCount
-      }\n`
-    );
-
-    return {
-      success: true,
-      futurasActivar: futurasActivar.rowCount,
-      vencidasInactivar: vencidasInactivar.rowCount,
-      sinIngresosInactivar: sinIngresosInactivar.rowCount,
-    };
-  } catch (error) {
-    await client.query("ROLLBACK");
-    console.error("❌ Error al actualizar estados de inscripciones:", error);
-    throw error;
-  } finally {
-    client.release();
   }
+
+  return {
+    success: true,
+    fecha: hoy,
+    inactivadas: inactivadas.rowCount,
+    activadas: activadas.rowCount,
+  };
+}
+
+// ============================================
+// Recalcular una sola vez por día (la primera petición del día espera)
+// ============================================
+let ultimoDiaSincronizado = null;
+let sincronizacionEnCurso = null;
+
+function asegurarEstadosAlDia() {
+  const hoy = hoyLaPaz();
+  if (ultimoDiaSincronizado === hoy) return Promise.resolve();
+  if (!sincronizacionEnCurso) {
+    sincronizacionEnCurso = actualizarEstadosInscripciones()
+      .then(() => {
+        ultimoDiaSincronizado = hoy;
+      })
+      .catch((error) => {
+        console.error(
+          "❌ Error al actualizar estados de inscripciones:",
+          error.message
+        );
+      })
+      .finally(() => {
+        sincronizacionEnCurso = null;
+      });
+  }
+  return sincronizacionEnCurso;
+}
+
+// Middleware: antes de atender, los estados quedan al día
+function estadosAlDiaMiddleware(req, res, next) {
+  asegurarEstadosAlDia().then(() => next(), () => next());
 }
 
 // ============================================
 // PROGRAMAR CRON
 // ============================================
 function startInscripcionesCron() {
-  const task = cron.schedule(CRON_EXPRESSION, actualizarEstadosInscripciones, {
-    scheduled: true,
-    timezone: TIMEZONE,
-  });
+  asegurarEstadosAlDia();
+
+  const task = cron.schedule(
+    CRON_EXPRESSION,
+    () => {
+      actualizarEstadosInscripciones()
+        .then(() => {
+          ultimoDiaSincronizado = hoyLaPaz();
+        })
+        .catch((error) =>
+          console.error(
+            "❌ Error al actualizar estados de inscripciones:",
+            error.message
+          )
+        );
+    },
+    { scheduled: true, timezone: TIMEZONE }
+  );
 
   console.log(
     `🕐 Cron de inscripciones programado: "${CRON_EXPRESSION}" (${TIMEZONE})`
@@ -159,9 +161,6 @@ function startInscripcionesCron() {
   return task;
 }
 
-// ============================================
-// EJECUCIÓN MANUAL (útil para testing)
-// ============================================
 async function runNow() {
   return await actualizarEstadosInscripciones();
 }
@@ -169,5 +168,8 @@ async function runNow() {
 module.exports = {
   startInscripcionesCron,
   actualizarEstadosInscripciones,
+  asegurarEstadosAlDia,
+  estadosAlDiaMiddleware,
+  condicionVigente,
   runNow,
 };

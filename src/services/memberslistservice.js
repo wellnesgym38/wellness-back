@@ -1,5 +1,6 @@
 // server/services/memberslistservice.js
 const { query, pool } = require("../../db");
+const { hoyLaPaz } = require("../utils/fechas");
 
 // ============================================
 // HELPER: construir WHERE base (reusado por getMembers y getAllMembers)
@@ -616,18 +617,30 @@ const updateInscriptionDates = async (
       throw err;
     }
 
-    // 2) Actualizar fechas
+    // 2) Actualizar fechas y recalcular el estado con las nuevas fechas:
+    //    si se amplía el vencimiento (permiso / días de reposición) vuelve a
+    //    'activo'; si se acorta o se mueve el inicio al futuro, 'inactivo'.
+    //    Sin ingresos disponibles sigue inactiva aunque la fecha alcance.
     const result = await client.query(
       `
-      UPDATE inscripciones
-      SET fecha_inicio = $1::date, fecha_vencimiento = $2::date
-      WHERE id = $3
-      RETURNING 
-        id, 
-        TO_CHAR(fecha_inicio, 'YYYY-MM-DD') AS fecha_inicio, 
-        TO_CHAR(fecha_vencimiento, 'YYYY-MM-DD') AS fecha_vencimiento
+      UPDATE inscripciones i
+      SET fecha_inicio = $1::date,
+          fecha_vencimiento = $2::date,
+          estado_inscripcion = CASE
+            WHEN $1::date <= $4::date
+             AND $2::date >= $4::date
+             AND (i.ingresos_disponibles IS NULL OR i.ingresos_disponibles > 0)
+            THEN 'activo'
+            ELSE 'inactivo'
+          END
+      WHERE i.id = $3
+      RETURNING
+        i.id,
+        TO_CHAR(i.fecha_inicio, 'YYYY-MM-DD') AS fecha_inicio,
+        TO_CHAR(i.fecha_vencimiento, 'YYYY-MM-DD') AS fecha_vencimiento,
+        i.estado_inscripcion
       `,
-      [startDate, expirationDate, inscripcion.id]
+      [startDate, expirationDate, inscripcion.id, hoyLaPaz()]
     );
     const updated = result.rows[0];
 
