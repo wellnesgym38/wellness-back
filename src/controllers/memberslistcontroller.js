@@ -127,16 +127,11 @@ const editMember = async (req, res) => {
     const { id } = req.params;
     const { nombres, apellidos, ci, phone } = req.body;
 
-    console.log("Controlador editMember - Datos recibidos:", {
-      id,
-      nombres,
-      apellidos,
-      ci,
-      phone,
-      userRol: req.user?.rol,
-    });
-
-    if (!nombres || !apellidos || !ci || !phone) {
+    if (
+      ![nombres, apellidos, ci, phone].every(
+        (v) => typeof v === "string" && v.trim()
+      )
+    ) {
       return res.status(400).json({
         success: false,
         message: "Todos los campos son requeridos",
@@ -145,10 +140,11 @@ const editMember = async (req, res) => {
 
     const result = await membersListService.editMember(
       id,
-      nombres,
-      apellidos,
-      ci,
-      phone
+      nombres.trim(),
+      apellidos.trim(),
+      ci.trim(),
+      phone.trim(),
+      { rol: req.user.rol, sucursalId: await resolveUserSucursalId(req) }
     );
 
     res.json({
@@ -167,7 +163,7 @@ const editMember = async (req, res) => {
       });
     }
 
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Error al editar miembro",
       error: process.env.NODE_ENV === "development" ? error.stack : undefined,
@@ -179,7 +175,10 @@ const deleteMember = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const result = await membersListService.deleteMember(id);
+    const result = await membersListService.deleteMember(id, {
+      rol: req.user.rol,
+      sucursalId: await resolveUserSucursalId(req),
+    });
 
     res.json({
       success: true,
@@ -188,7 +187,7 @@ const deleteMember = async (req, res) => {
     });
   } catch (error) {
     console.error("Error en deleteMember controller:", error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Error al eliminar miembro",
       error: process.env.NODE_ENV === "development" ? error.stack : undefined,
@@ -260,7 +259,11 @@ const updateInscriptionDates = async (req, res) => {
     }
 
     const usuarioId = req.user?.idusuario || req.user?.id;
-    const sucursalId = await resolveUserSucursalId(req);
+    // Recepción: siempre su sucursal. Admin: la que esté viendo en la lista.
+    const sucursalId =
+      req.user?.rol === "admin"
+        ? Number(req.body.sucursalId) || null
+        : await resolveUserSucursalId(req);
 
     if (!usuarioId) {
       return res.status(401).json({

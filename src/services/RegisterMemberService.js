@@ -4,7 +4,8 @@ const {
   splitMontoPorMetodo,
   round2,
 } = require("../utils/cajaMovimientos");
-const { ahoraLaPaz } = require("../utils/fechas");
+const { ahoraLaPaz, hoyLaPaz } = require("../utils/fechas");
+const { validarVigenciaCupon } = require("../utils/cupones");
 
 // ============================================
 // CONVENCIÓN DE ESTADOS POR TABLA (verificado en BD)
@@ -76,6 +77,30 @@ function addDiasYMD(ymd, dias) {
   const m = String(d.getUTCMonth() + 1).padStart(2, "0");
   const day = String(d.getUTCDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
+}
+
+// Suma meses como date-fns en la pantalla (31 ene + 1 mes = 28 feb)
+function addMesesYMD(ymd, meses) {
+  const [y, m, d] = ymd.split("-").map(Number);
+  const ultimo = new Date(Date.UTC(y, m - 1 + meses + 1, 0));
+  const fecha = new Date(
+    Date.UTC(y, m - 1 + meses, Math.min(d, ultimo.getUTCDate()))
+  );
+  return fecha.toISOString().slice(0, 10);
+}
+
+function validarRangoFechas(inicio, fin) {
+  const valida = (s) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s || "")) return false;
+    const d = new Date(`${s}T00:00:00Z`);
+    return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+  };
+  if (!valida(inicio) || !valida(fin)) {
+    throw new Error("Las fechas de la inscripción no son válidas");
+  }
+  if (fin < inicio) {
+    throw new Error("El vencimiento no puede ser anterior al inicio");
+  }
 }
 
 // ============================================
@@ -172,11 +197,11 @@ exports.getActiveSubscriptions = async (personaId, sucursalId) => {
     LEFT JOIN tipos_servicio ts ON s.tipo_servicio_id = ts.id
     WHERE i.persona_id = $1
       AND i.estado = $2
-      AND i.fecha_vencimiento >= CURRENT_DATE
+      AND i.fecha_vencimiento >= $4::date
       AND (i.sucursal_id = $3 OR s.multisucursal = true)
     ORDER BY i.fecha_inicio ASC
   `,
-    [personaId, ESTADO.inscripciones, sucursalId]
+    [personaId, ESTADO.inscripciones, sucursalId, hoyLaPaz()]
   );
 
   return result.rows;
@@ -257,18 +282,7 @@ exports.validateCoupon = async (codigo, sucursalId) => {
     throw new Error("El cupón no está disponible en esta sucursal");
   }
 
-  const hoy = new Date();
-  hoy.setHours(0, 0, 0, 0);
-  const inicio = new Date(cupon.fecha_inicio);
-  inicio.setHours(0, 0, 0, 0);
-  const fin = new Date(cupon.fecha_fin);
-  fin.setHours(23, 59, 59, 999);
-
-  if (hoy < inicio) throw new Error("El cupón aún no está vigente");
-  if (hoy > fin) throw new Error("El cupón ha expirado");
-  if (cupon.usos_maximos > 0 && cupon.usos >= cupon.usos_maximos) {
-    throw new Error("El cupón ha alcanzado su límite de usos");
-  }
+  validarVigenciaCupon(cupon);
 
   return {
     id: cupon.id,
@@ -297,11 +311,11 @@ exports.getAvailableCoupons = async (sucursalId) => {
     WHERE cs.sucursal_id = $1
       AND c.estado = $2
       AND c.aplica_servicios = true
-      AND CURRENT_DATE BETWEEN c.fecha_inicio AND c.fecha_fin
+      AND $3::date BETWEEN c.fecha_inicio AND c.fecha_fin
       AND (c.usos_maximos = 0 OR c.usos < c.usos_maximos)
     ORDER BY c.codigo
   `,
-    [sucursalId, ESTADO.cupones]
+    [sucursalId, ESTADO.cupones, hoyLaPaz()]
   );
 
   return result.rows.map((c) => ({
@@ -336,15 +350,15 @@ async function analizarConflictoInscripcion(
     LEFT JOIN tipos_servicio ts ON s.tipo_servicio_id = ts.id
     WHERE i.persona_id = $1
       AND i.estado = $2
-      AND ts.nombre = $3
-      AND i.fecha_vencimiento >= CURRENT_DATE
+      AND COALESCE(ts.nombre, 'general') = $3
+      AND i.fecha_vencimiento >= $5::date
       AND (
         i.sucursal_id = $4
         OR s.multisucursal = TRUE
       )
     ORDER BY i.fecha_inicio ASC
   `,
-    [personaId, ESTADO.inscripciones, tipoServicio, sucursalId]
+    [personaId, ESTADO.inscripciones, tipoServicio, sucursalId, hoyLaPaz()]
   );
 
   const inscripciones = result.rows;
@@ -404,6 +418,17 @@ exports.analizarConflictoInscripcion = analizarConflictoInscripcion;
 // REGISTRAR MIEMBRO (MULTI-PERSONA)
 // ============================================
 exports.registerMember = async (registrationData) => {
+  // El middleware puede dejarla como texto (y "1" no es igual a 1)
+  registrationData.sucursalId = Number(registrationData.sucursalId);
+  if (
+    !(registrationData.sucursalId > 0) ||
+    !Array.isArray(registrationData.personas) ||
+    !Array.isArray(registrationData.servicios) ||
+    registrationData.servicios.length === 0
+  ) {
+    throw new Error("Datos de la inscripción incompletos");
+  }
+
   const client = await pool.connect();
 
   try {
@@ -421,6 +446,16 @@ exports.registerMember = async (registrationData) => {
       let personaId =
         p.personaId && Number(p.personaId) > 0 ? Number(p.personaId) : null;
 
+      if (personaId) {
+        const vigente = await client.query(
+          `SELECT id FROM personas WHERE id = $1 AND estado = $2`,
+          [personaId, ESTADO.personas]
+        );
+        if (vigente.rows.length === 0) {
+          throw new Error("El cliente seleccionado ya no existe. Búscalo de nuevo.");
+        }
+      }
+
       if (!personaId) {
         const existing = await client.query(
           `SELECT id FROM personas WHERE ci = $1 AND estado = $2`,
@@ -436,20 +471,14 @@ exports.registerMember = async (registrationData) => {
             ? toYMD(p.fechaNacimiento)
             : null;
 
-          const ins = await client.query(
-            `INSERT INTO personas (nombres, apellidos, ci, telefono, fecha_nacimiento, estado)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             RETURNING id`,
-            [
-              p.nombres,
-              p.apellidos,
-              p.ci,
-              p.telefono || null,
-              fechaNac,
-              ESTADO.personas,
-            ]
-          );
-          personaId = ins.rows[0].id;
+          const nueva = await insertarOReactivarPersona(client, {
+            nombres: p.nombres,
+            apellidos: p.apellidos,
+            ci: p.ci,
+            telefono: p.telefono || null,
+            fechaNac,
+          });
+          personaId = nueva.id;
         }
       }
 
@@ -471,6 +500,7 @@ exports.registerMember = async (registrationData) => {
         INNER JOIN servicio_sucursal ss ON s.id = ss.servicio_id
         LEFT JOIN tipos_servicio ts ON s.tipo_servicio_id = ts.id
         WHERE s.id = $1 AND ss.sucursal_id = $2 AND ss.disponible = true
+          AND s.estado = 1
       `,
         [servicio.servicioId, registrationData.sucursalId]
       );
@@ -608,12 +638,12 @@ exports.registerMember = async (registrationData) => {
           const finActivaYMD = toYMD(conflicto.activa.fecha_vencimiento);
           const inicioYMD = addDiasYMD(finActivaYMD, 1);
 
-          const duracionDias =
+          // La misma fecha que se mostró en pantalla (antes: meses de 30 días)
+          const duracion = Number(servicio.cantidad_duracion);
+          const finYMD =
             servicio.tipo_duracion === "dias"
-              ? Number(servicio.cantidad_duracion)
-              : Number(servicio.cantidad_duracion) * 30;
-
-          const finYMD = addDiasYMD(inicioYMD, duracionDias);
+              ? addDiasYMD(inicioYMD, duracion)
+              : addMesesYMD(inicioYMD, duracion);
 
           acciones.push({
             servicio,
@@ -637,6 +667,13 @@ exports.registerMember = async (registrationData) => {
       }
     }
 
+    if (acciones.length === 0) {
+      throw new Error("Debes asignar al menos un cliente al servicio");
+    }
+    for (const accion of acciones) {
+      validarRangoFechas(accion.fechaInicio, accion.fechaVencimiento);
+    }
+
     // ============================================
     // 5. Validar cupón
     // ============================================
@@ -648,6 +685,7 @@ exports.registerMember = async (registrationData) => {
                c.fecha_inicio, c.fecha_fin, c.aplica_servicios, c.estado
         FROM cupones c
         WHERE UPPER(c.codigo) = UPPER($1)
+        FOR UPDATE
       `,
         [registrationData.cupon_codigo.trim()]
       );
@@ -678,22 +716,7 @@ exports.registerMember = async (registrationData) => {
         throw new Error("El cupón no está disponible en esta sucursal");
       }
 
-      const hoy = new Date();
-      hoy.setHours(0, 0, 0, 0);
-      const inicio = new Date(cupon.fecha_inicio);
-      inicio.setHours(0, 0, 0, 0);
-      const fin = new Date(cupon.fecha_fin);
-      fin.setHours(23, 59, 59, 999);
-
-      if (hoy < inicio) throw new Error("El cupón aún no está vigente");
-      if (hoy > fin) throw new Error("El cupón ha expirado");
-      if (cupon.usos_maximos > 0 && cupon.usos >= cupon.usos_maximos) {
-        throw new Error("El cupón ha alcanzado su límite de usos");
-      }
-
-      await client.query(`SELECT id FROM cupones WHERE id = $1 FOR UPDATE`, [
-        cupon.id,
-      ]);
+      validarVigenciaCupon(cupon);
 
       cuponId = cupon.id;
 
@@ -726,14 +749,21 @@ exports.registerMember = async (registrationData) => {
       } = accion;
 
       if (tipoAccion === "reemplazo" && reemplazaId) {
-        console.log(
-          `🔄 Reemplazando inscripción anterior id=${reemplazaId} → estado_inscripcion='inactivo'`
-        );
-        const upd = await client.query(
-          `UPDATE inscripciones SET estado_inscripcion = 'inactivo' WHERE id = $1 RETURNING id`,
+        // En un plan multisucursal, también sus filas en las otras sucursales
+        await client.query(
+          `UPDATE inscripciones h
+           SET estado_inscripcion = 'inactivo'
+           FROM inscripciones i
+           INNER JOIN servicios s ON s.id = i.servicio_id
+           WHERE i.id = $1
+             AND (h.id = i.id
+                  OR (s.multisucursal = TRUE
+                      AND h.persona_id = i.persona_id
+                      AND h.servicio_id = i.servicio_id
+                      AND h.fecha_inicio = i.fecha_inicio
+                      AND h.fecha_vencimiento = i.fecha_vencimiento))`,
           [reemplazaId]
         );
-        console.log(`✅ Inscripción ${reemplazaId} inactivada:`, upd.rows);
       }
 
       const fechaInicioYMD = toYMD(fechaInicio);
@@ -765,10 +795,6 @@ exports.registerMember = async (registrationData) => {
         ]
       );
 
-      console.log(
-        `📝 Inscripción creada: id=${ins.rows[0].id}, persona=${personaId}, servicio=${servicio.servicioId}, estado_inscripcion=${estadoInscripcion}, inicio=${fechaInicio}, fin=${fechaVencimiento}`
-      );
-
       if (personaId !== null) {
         inscripcionesMap[`${servicio.servicioId}:${personaId}`] =
           ins.rows[0].id;
@@ -776,11 +802,9 @@ exports.registerMember = async (registrationData) => {
         inscripcionesMap[`${servicio.servicioId}:NULL`] = ins.rows[0].id;
       }
 
-      if (
-        servicio.multisucursal &&
-        estadoInscripcion === "activo" &&
-        personaId !== null
-      ) {
+      // También las programadas a futuro: si no, al empezar solo aparecían
+      // en la sucursal donde se vendieron
+      if (servicio.multisucursal && personaId !== null) {
         const otras = await client.query(
           `
           SELECT sucursal_id
@@ -816,6 +840,31 @@ exports.registerMember = async (registrationData) => {
     // ============================================
     // 8. Detalle de pago
     // ============================================
+    if (!["efectivo", "qr", "mixto"].includes(registrationData.formaPago)) {
+      throw new Error("Forma de pago inválida");
+    }
+    if (registrationData.pagoPlazos && personaIds.length === 0) {
+      throw new Error("Para un pago en plazos debes seleccionar un cliente");
+    }
+    if (registrationData.formaPago === "mixto") {
+      const cobrado = round2(
+        registrationData.pagoPlazos
+          ? registrationData.montoEntregado
+          : registrationData.total
+      );
+      const efectivo = Number(registrationData.montoEfectivo);
+      const qr = Number(registrationData.montoQr);
+      if (
+        !(efectivo >= 0) ||
+        !(qr >= 0) ||
+        Math.abs(efectivo + qr - cobrado) > 0.01
+      ) {
+        throw new Error(
+          `Efectivo y QR deben sumar Bs. ${cobrado.toFixed(2)}`
+        );
+      }
+    }
+
     let detallePago = null;
     if (registrationData.formaPago === "efectivo") {
       detallePago = "Pago completo en efectivo";
@@ -862,9 +911,6 @@ exports.registerMember = async (registrationData) => {
       throw new Error(
         "El total no coincide con los precios actuales. Recarga la página."
       );
-    }
-    if (!["efectivo", "qr", "mixto"].includes(registrationData.formaPago)) {
-      throw new Error("Forma de pago inválida");
     }
     if (registrationData.pagoPlazos) {
       const entregado = round2(registrationData.montoEntregado || 0);
@@ -1034,12 +1080,6 @@ exports.registerMember = async (registrationData) => {
   } catch (error) {
     await client.query("ROLLBACK");
     console.error("❌ Error in registerMember service:", error);
-    console.error("❌ Detalles:", {
-      message: error.message,
-      code: error.code,
-      detail: error.detail,
-      where: error.where,
-    });
     throw error;
   } finally {
     client.release();
@@ -1070,69 +1110,6 @@ exports.getPagosPendientes = async (personaId) => {
   );
 
   return result.rows;
-};
-
-exports.updatePagoPendiente = async (pagoId, montoPagado) => {
-  const client = await pool.connect();
-
-  try {
-    await client.query("BEGIN");
-
-    const pagoActual = await client.query(
-      `
-      SELECT monto_pagado, monto_pendiente, monto_total
-      FROM pagos_pendientes
-      WHERE id = $1 AND estado = 'pendiente'
-    `,
-      [pagoId]
-    );
-
-    if (pagoActual.rows.length === 0) {
-      throw new Error("Pago pendiente no encontrado");
-    }
-
-    const { monto_pagado, monto_pendiente } = pagoActual.rows[0];
-
-    const nuevoMontoPagado = parseFloat(monto_pagado) + parseFloat(montoPagado);
-    const nuevoMontoPendiente =
-      parseFloat(monto_pendiente) - parseFloat(montoPagado);
-
-    if (nuevoMontoPendiente < 0) {
-      throw new Error("El monto pagado no puede ser mayor al monto pendiente");
-    }
-
-    // Hora de La Paz calculada aquí (antes era una consulta a la base)
-    const fechaActual = ahoraLaPaz();
-
-    await client.query(
-      `
-      UPDATE pagos_pendientes
-      SET
-        monto_pagado = $1,
-        monto_pendiente = $2,
-        fecha_ultima_actualizacion = $3,
-        estado = CASE WHEN $2 = 0 THEN 'completado' ELSE 'pendiente' END
-      WHERE id = $4
-    `,
-      [nuevoMontoPagado, nuevoMontoPendiente, fechaActual, pagoId]
-    );
-
-    await client.query("COMMIT");
-
-    return {
-      success: true,
-      message:
-        nuevoMontoPendiente === 0
-          ? "Pago completado exitosamente"
-          : "Pago actualizado exitosamente",
-    };
-  } catch (error) {
-    await client.query("ROLLBACK");
-    console.error("Error updating pending payment:", error);
-    throw error;
-  } finally {
-    client.release();
-  }
 };
 
 // ============================================
@@ -1240,6 +1217,42 @@ function errorPosibleDuplicado(duplicados) {
   return error;
 }
 
+// Alta de cliente. El CI es único también entre eliminados: si era un cliente
+// eliminado se reactiva con los datos nuevos (antes fallaba sin explicación).
+async function insertarOReactivarPersona(client, datos) {
+  const { nombres, apellidos, ci, telefono, fechaNac } = datos;
+  const previa = await client.query(
+    `SELECT p.id,
+            EXISTS (SELECT 1 FROM empleados e
+                    WHERE e.persona_id = p.id AND e.estado IN (0, 1)) AS es_empleado
+     FROM personas p
+     WHERE p.ci = $1 AND p.estado <> $2`,
+    [ci, ESTADO.personas]
+  );
+  const columnas = "id, nombres, apellidos, ci, telefono, fecha_nacimiento";
+  if (previa.rows.length > 0) {
+    if (previa.rows[0].es_empleado) {
+      throw new Error(`El CI ${ci} pertenece a un empleado`);
+    }
+    const r = await client.query(
+      `UPDATE personas
+       SET nombres = $1, apellidos = $2, telefono = COALESCE($3, telefono),
+           fecha_nacimiento = COALESCE($4::date, fecha_nacimiento), estado = $5
+       WHERE id = $6
+       RETURNING ${columnas}`,
+      [nombres, apellidos, telefono, fechaNac, ESTADO.personas, previa.rows[0].id]
+    );
+    return r.rows[0];
+  }
+  const r = await client.query(
+    `INSERT INTO personas (nombres, apellidos, ci, telefono, fecha_nacimiento, estado)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING ${columnas}`,
+    [nombres, apellidos, ci, telefono, fechaNac, ESTADO.personas]
+  );
+  return r.rows[0];
+}
+
 exports.createPersonQuick = async (personData) => {
   const { nombres, apellidos, ci, telefono, fechaNacimiento, confirmarDuplicadosIds } = personData;
   if (![nombres, apellidos, ci].every((v) => typeof v === "string" && v.trim()) || !normalizarCI(ci)) {
@@ -1260,14 +1273,15 @@ exports.createPersonQuick = async (personData) => {
       throw errorPosibleDuplicado(duplicados);
     }
     const fechaNac = fechaNacimiento ? toYMD(fechaNacimiento) : null;
-    const result = await client.query(
-      `INSERT INTO personas (nombres, apellidos, ci, telefono, fecha_nacimiento, estado)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, nombres, apellidos, ci, telefono, fecha_nacimiento`,
-      [nombres, apellidos, ci, telefono || null, fechaNac, ESTADO.personas]
-    );
+    const persona = await insertarOReactivarPersona(client, {
+      nombres: nombres.trim(),
+      apellidos: apellidos.trim(),
+      ci: ci.trim(),
+      telefono: (telefono || "").trim() || null,
+      fechaNac,
+    });
     await client.query("COMMIT");
-    return { alreadyExists: false, persona: result.rows[0] };
+    return { alreadyExists: false, persona };
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;

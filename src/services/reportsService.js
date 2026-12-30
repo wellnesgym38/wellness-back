@@ -19,6 +19,19 @@ const formatDateToSQL = (date) => {
   return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
 };
 
+// Parte en efectivo (0 a 1) de una venta mixta, según el detalle guardado
+// ("Efectivo: X, QR: Y"). Sin detalle legible: mitad y mitad.
+const montoDelDetalle = (alias, etiqueta) =>
+  `NULLIF(REPLACE((regexp_match(COALESCE(${alias}.detalle_pago, ''), '${etiqueta}\\s*[:=]?\\s*(?:Bs\\.?)?\\s*([0-9]+(?:[.,][0-9]+)?)', 'i'))[1], ',', '.'), '')::numeric`;
+const parteEfectivoSQL = (alias) => {
+  const ef = montoDelDetalle(alias, "efectivo");
+  const qr = montoDelDetalle(alias, "QR");
+  return `(CASE ${alias}.forma_pago
+    WHEN 'efectivo' THEN 1
+    WHEN 'mixto' THEN COALESCE(${ef} / NULLIF(${ef} + ${qr}, 0), 0.5)
+    ELSE 0 END)`;
+};
+
 const obtenerFechasFiltro = (filtros) => {
   let fechaInicio, fechaFin;
   const hoyBolivia = getBoliviaDate();
@@ -66,8 +79,10 @@ const obtenerFechasFiltro = (filtros) => {
       break;
 
     case "lastMonth": {
-      const mesPasado = new Date(hoyBolivia);
-      mesPasado.setUTCMonth(mesPasado.getUTCMonth() - 1);
+      // Desde el día 1: el 31 menos un mes caía otra vez en el mes actual
+      const mesPasado = new Date(
+        Date.UTC(hoyBolivia.getUTCFullYear(), hoyBolivia.getUTCMonth() - 1, 1)
+      );
       fechaInicio = new Date(Date.UTC(mesPasado.getUTCFullYear(), mesPasado.getUTCMonth(), 1, 0, 0, 0));
       fechaFin = new Date(Date.UTC(mesPasado.getUTCFullYear(), mesPasado.getUTCMonth() + 1, 0, 23, 59, 59));
       break;
@@ -427,14 +442,15 @@ const obtenerProductosMasVendidos = async (fechaInicio, fechaFin, sucursalId) =>
         p.nombre,
         SUM(dvp.cantidad) as ventas,
         COALESCE(SUM(dvp.subtotal), 0) as ingresos,
-        COALESCE(ps.stock, 0) as stock
+        (SELECT COALESCE(SUM(ps.stock), 0) FROM producto_sucursal ps
+          WHERE ps.producto_id = p.id
+          ${sucursalId && sucursalId !== "all" ? `AND ps.sucursal_id = $${paramCount}` : ""}
+        ) as stock
       FROM productos p
       JOIN detalle_venta_productos dvp ON p.id = dvp.producto_id
       JOIN ventas_productos vp ON dvp.venta_producto_id = vp.id
-      LEFT JOIN producto_sucursal ps ON p.id = ps.producto_id 
-        AND ps.sucursal_id = ${sucursalId && sucursalId !== "all" ? `$${paramCount}` : "vp.sucursal_id"}
       ${whereClause}
-      GROUP BY p.id, p.nombre, ps.stock
+      GROUP BY p.id, p.nombre
       ORDER BY ventas DESC
       LIMIT 8
     `;
@@ -489,9 +505,8 @@ const obtenerAtrasosTrabajadores = async (fechaInicio, fechaFin, sucursalId) => 
           ELSE NULL END
         ) as dias_atraso
       FROM registros_acceso ra
-      JOIN usuarios u ON ra.usuario_registro_id = u.id
-      JOIN empleados e ON u.empleado_id = e.id
-      JOIN personas p ON e.persona_id = p.id
+      -- El atraso es de quien marca, no del usuario que registró la entrada
+      JOIN personas p ON ra.persona_id = p.id
       ${whereClause}
       GROUP BY p.id, p.nombres, p.apellidos
       ORDER BY minutos_acumulados DESC
@@ -522,7 +537,7 @@ const obtenerTendenciasMensuales = async (fechaInicio, fechaFin, sucursalId) => 
     const fechaActual = getBoliviaDate();
     for (let i = 5; i >= 0; i--) {
       const mes = new Date(Date.UTC(fechaActual.getUTCFullYear(), fechaActual.getUTCMonth() - i, 1));
-      const mesSiguiente = new Date(Date.UTC(fechaActual.getUTCFullYear(), fechaActual.getUTCMonth() - i + 1, 0));
+      const mesSiguiente = new Date(Date.UTC(fechaActual.getUTCFullYear(), fechaActual.getUTCMonth() - i + 1, 0, 23, 59, 59));
       const nombreMes = meses[mes.getUTCMonth()];
 
       const fechaInicioMesStr = formatDateToSQL(mes);
@@ -876,12 +891,13 @@ const obtenerDesglosePagos = async (filtros) => {
         v.sucursal_id::text as "sucursalId",
         v.tipo,
         v.forma_pago,
-        COALESCE(SUM(v.total), 0) as total
+        COALESCE(SUM(v.total), 0) as total,
+        COALESCE(SUM(v.total * ${parteEfectivoSQL("v")}), 0) as total_efectivo
       FROM (
-        SELECT sucursal_id, total, forma_pago, 'servicio' as tipo, fecha
+        SELECT sucursal_id, total, forma_pago, detalle_pago, 'servicio' as tipo, fecha
         FROM ventas_servicios
         UNION ALL
-        SELECT sucursal_id, total, forma_pago, 'producto' as tipo, fecha
+        SELECT sucursal_id, total, forma_pago, detalle_pago, 'producto' as tipo, fecha
         FROM ventas_productos
       ) v
       ${whereClause}
@@ -909,9 +925,10 @@ const obtenerDesglosePagos = async (filtros) => {
       const esEfectivo = row.forma_pago === "efectivo";
       const esQr = row.forma_pago === "qr";
       const esMixto = row.forma_pago === "mixto";
+      const efectivoMixto = parseFloat(row.total_efectivo) || 0;
 
-      const montoEfectivo = esEfectivo ? monto : esMixto ? monto / 2 : 0;
-      const montoQr = esQr ? monto : esMixto ? monto / 2 : 0;
+      const montoEfectivo = esEfectivo ? monto : esMixto ? efectivoMixto : 0;
+      const montoQr = esQr ? monto : esMixto ? monto - efectivoMixto : 0;
 
       if (row.tipo === "servicio") {
         desglose[row.sucursalId].serviciosEfectivo += montoEfectivo;
@@ -960,6 +977,7 @@ const obtenerDesgloseProductos = async (filtros) => {
         p.nombre as "productoNombre",
         vp.forma_pago as "formaPago",
         COALESCE(SUM(dvp.subtotal), 0) as monto,
+        COALESCE(SUM(dvp.subtotal * ${parteEfectivoSQL("vp")}), 0) as "montoEfectivo",
         COUNT(dvp.id) as ventas
       FROM ventas_productos vp
       INNER JOIN sucursales s ON vp.sucursal_id = s.id
@@ -1003,8 +1021,8 @@ const obtenerDesgloseProductos = async (filtros) => {
         item.qrMonto += monto;
         item.qrVentas += ventas;
       } else if (row.formaPago === "mixto") {
-        item.efectivoMonto += monto / 2;
-        item.qrMonto += monto / 2;
+        item.efectivoMonto += parseFloat(row.montoEfectivo) || 0;
+        item.qrMonto += monto - (parseFloat(row.montoEfectivo) || 0);
         item.efectivoVentas += Math.ceil(ventas / 2);
         item.qrVentas += Math.floor(ventas / 2);
       }
@@ -1048,6 +1066,7 @@ const obtenerDesgloseServicios = async (filtros) => {
         srv.nombre as "servicioNombre",
         vs.forma_pago as "formaPago",
         COALESCE(SUM(dvs.precio), 0) as monto,
+        COALESCE(SUM(dvs.precio * ${parteEfectivoSQL("vs")}), 0) as "montoEfectivo",
         COUNT(dvs.id) as ventas
       FROM ventas_servicios vs
       INNER JOIN sucursales s ON vs.sucursal_id = s.id
@@ -1092,8 +1111,8 @@ const obtenerDesgloseServicios = async (filtros) => {
         item.qrMonto += monto;
         item.qrVentas += ventas;
       } else if (row.formaPago === "mixto") {
-        item.efectivoMonto += monto / 2;
-        item.qrMonto += monto / 2;
+        item.efectivoMonto += parseFloat(row.montoEfectivo) || 0;
+        item.qrMonto += monto - (parseFloat(row.montoEfectivo) || 0);
         item.efectivoVentas += Math.ceil(ventas / 2);
         item.qrVentas += Math.floor(ventas / 2);
       }
@@ -1373,7 +1392,13 @@ const obtenerAtrasosEmpleados = async (mes, sucursalId = null) => {
         ) as minutos
       FROM registros_acceso ra
       INNER JOIN personas p ON ra.persona_id = p.id
-      INNER JOIN empleados e ON p.id = e.persona_id
+      -- Una persona recontratada tiene varias filas de empleado: solo la última
+      INNER JOIN LATERAL (
+        SELECT e2.id, e2.sucursal_id FROM empleados e2
+        WHERE e2.persona_id = p.id
+        ORDER BY (e2.estado = 1) DESC, e2.id DESC
+        LIMIT 1
+      ) e ON TRUE
       LEFT JOIN sucursales s ON e.sucursal_id = s.id
       ${whereClause}
       ORDER BY ra.fecha DESC
@@ -1485,6 +1510,12 @@ const obtenerPagosInformativos = async (mes, sucursalId = null) => {
 // ============================================
 const actualizarSueldoEmpleado = async (empleadoId, sueldoBase, comision) => {
   try {
+    for (const monto of [sueldoBase, comision]) {
+      if (monto === undefined || monto === null) continue;
+      if (!Number.isFinite(Number(monto)) || Number(monto) < 0) {
+        throw new Error("El sueldo y la comisión deben ser montos válidos");
+      }
+    }
     if (sueldoBase !== undefined && sueldoBase !== null) {
       await query(
         `UPDATE empleados SET sueldo = $1 WHERE id = $2`,

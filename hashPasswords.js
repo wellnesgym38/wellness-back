@@ -1,13 +1,14 @@
+require('dotenv').config();
 const { Pool } = require('pg');
 const bcrypt = require('bcrypt');
 
-// Configuración de la conexión a la base de datos
+// Conexión: se toma del archivo .env (nunca escribir credenciales aquí)
 const pool = new Pool({
-  user: 'postgres',        // Reemplaza con tu usuario de PostgreSQL
-  host: 'localhost',         // Reemplaza con tu host
-  database: 'wellnes', // Reemplaza con el nombre de tu BD
-  password: 'Univalle', // Reemplaza con tu contraseña
-  port: 5432,                // Reemplaza con tu puerto si es diferente
+  user: process.env.DB_USER,
+  host: process.env.DB_HOST,
+  database: process.env.DB_NAME,
+  password: process.env.DB_PASSWORD,
+  port: process.env.DB_PORT,
 });
 
 async function query(text, params) {

@@ -422,7 +422,7 @@ const toggleServiceStatus = async (id) => {
   const result = await query(
     `UPDATE servicios 
      SET estado = CASE WHEN estado = 1 THEN 0 ELSE 1 END 
-     WHERE id = $1 
+     WHERE id = $1 AND estado IN (0, 1)
      RETURNING id, nombre AS name, descripcion AS description, precio AS price, 
                numero_ingresos AS "maxEntries", multisucursal, 
                tipo_duracion AS "tipoDuracion", cantidad_duracion AS "cantidadDuracion",

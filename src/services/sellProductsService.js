@@ -2,6 +2,7 @@
 const { query, pool } = require("../../db");
 const { rutaImagen } = require("../utils/imagenes");
 const { registrarCobroEnCaja, round2 } = require("../utils/cajaMovimientos");
+const { validarVigenciaCupon } = require("../utils/cupones");
 
 // ============================================
 // HELPER: Obtiene sucursal y caja del usuario
@@ -57,7 +58,7 @@ const resolveUserContext = async (userId, sucursalId = null, usuario = null) => 
       `
       SELECT c.id
       FROM cajas c
-      WHERE c.sucursal_id = $1
+      WHERE c.sucursal_id = $1 AND COALESCE(c.estado, 1) = 1
       ORDER BY
         COALESCE(c.estado_caja = 'abierta' AND (
             SELECT mc.usuario_id
@@ -264,24 +265,7 @@ const validateCoupon = async (userId, codigo, sucursalId = null, usuario = null)
       throw new Error("El cupón no está disponible en esta sucursal");
     }
 
-    const hoy = new Date();
-    hoy.setHours(0, 0, 0, 0);
-    const inicio = new Date(cupon.fecha_inicio);
-    inicio.setHours(0, 0, 0, 0);
-    const fin = new Date(cupon.fecha_fin);
-    fin.setHours(23, 59, 59, 999);
-
-    if (hoy < inicio) {
-      throw new Error("El cupón aún no está vigente");
-    }
-
-    if (hoy > fin) {
-      throw new Error("El cupón ha expirado");
-    }
-
-    if (cupon.usos_maximos > 0 && cupon.usos >= cupon.usos_maximos) {
-      throw new Error("El cupón ha alcanzado su límite de usos");
-    }
+    validarVigenciaCupon(cupon);
 
     return {
       id: cupon.id.toString(),
@@ -350,7 +334,7 @@ const processSale = async (userId, saleData, sucursalId = null) => {
         `
         SELECT c.id
         FROM cajas c
-        WHERE c.sucursal_id = $1
+        WHERE c.sucursal_id = $1 AND COALESCE(c.estado, 1) = 1
         ORDER BY
           COALESCE(c.estado_caja = 'abierta' AND (
               SELECT mc.usuario_id
@@ -432,6 +416,7 @@ const processSale = async (userId, saleData, sucursalId = null) => {
        FROM producto_sucursal ps
        JOIN productos p ON ps.producto_id = p.id
        WHERE ps.producto_id = ANY($1::int[]) AND ps.sucursal_id = $2
+         AND p.estado = 1
        ORDER BY ps.producto_id
        FOR UPDATE OF ps`,
       [[...cantidadesPorProducto.keys()], sucursal_id]
@@ -515,6 +500,7 @@ const processSale = async (userId, saleData, sucursalId = null) => {
           c.estado
         FROM cupones c
         WHERE UPPER(c.codigo) = UPPER($1)
+        FOR UPDATE
       `;
 
       const cuponResult = await client.query(cuponQuery, [
@@ -548,29 +534,7 @@ const processSale = async (userId, saleData, sucursalId = null) => {
         throw new Error("El cupón no está disponible en esta sucursal");
       }
 
-      const hoy = new Date();
-      hoy.setHours(0, 0, 0, 0);
-      const inicio = new Date(cupon.fecha_inicio);
-      inicio.setHours(0, 0, 0, 0);
-      const fin = new Date(cupon.fecha_fin);
-      fin.setHours(23, 59, 59, 999);
-
-      if (hoy < inicio) {
-        throw new Error("El cupón aún no está vigente");
-      }
-
-      if (hoy > fin) {
-        throw new Error("El cupón ha expirado");
-      }
-
-      if (cupon.usos_maximos > 0 && cupon.usos >= cupon.usos_maximos) {
-        throw new Error("El cupón ha alcanzado su límite de usos");
-      }
-
-      await client.query(
-        `SELECT id FROM cupones WHERE id = $1 FOR UPDATE`,
-        [cupon.id]
-      );
+      validarVigenciaCupon(cupon);
 
       cuponId = cupon.id;
 

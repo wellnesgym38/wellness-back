@@ -82,7 +82,7 @@ const getObjetivosMensuales = async (req, res) => {
 const guardarObjetivoMensual = async (req, res) => {
   try {
     const { sucursalId, mes, objetivo } = req.body;
-    const usuarioId = req.user?.id || req.usuario?.id || null;
+    const usuarioId = req.user?.idusuario || null;
 
     if (!sucursalId || !mes || !objetivo) {
       return res.status(400).json({

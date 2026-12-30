@@ -3,12 +3,9 @@ const db = require("../../db");
 const bcrypt = require("bcrypt");
 
 const changePassword = async (userId, currentPassword, newPassword) => {
-  const client = await db.pool.connect();
-
+  // Son consultas sueltas: con una transacción, las salidas anticipadas
+  // (contraseña incorrecta, etc.) devolvían la conexión sin cerrarla.
   try {
-    await client.query("BEGIN");
-
-
     // 1. Obtener la contraseña actual del usuario
     const userQuery = `
       SELECT u.id, u.password_hash, e.rol, p.nombres, p.apellidos 
@@ -18,7 +15,7 @@ const changePassword = async (userId, currentPassword, newPassword) => {
       WHERE u.id = $1
     `;
 
-    const userResult = await client.query(userQuery, [userId]);
+    const userResult = await db.query(userQuery, [userId]);
 
 
     if (userResult.rows.length === 0) {
@@ -58,17 +55,15 @@ const changePassword = async (userId, currentPassword, newPassword) => {
     const hashedPassword = await bcrypt.hash(newPassword, 10);
 
     // 5. Actualizar la contraseña
-    await client.query("UPDATE usuarios SET password_hash = $1 WHERE id = $2", [
+    await db.query("UPDATE usuarios SET password_hash = $1 WHERE id = $2", [
       hashedPassword,
       userId,
     ]);
 
 
-    await client.query("COMMIT");
-
-    // 6. (fuera de la transacción) Registrar el cambio en un log
+    // 6. Registrar el cambio en un log
     try {
-      await client.query(`
+      await db.query(`
         CREATE TABLE IF NOT EXISTS cambios_password (
           id SERIAL PRIMARY KEY,
           usuario_id INTEGER NOT NULL,
@@ -77,7 +72,7 @@ const changePassword = async (userId, currentPassword, newPassword) => {
         )
       `);
 
-      await client.query(
+      await db.query(
         `INSERT INTO cambios_password (usuario_id, fecha_cambio, descripcion) 
          VALUES ($1, NOW(), $2)`,
         [
@@ -94,15 +89,12 @@ const changePassword = async (userId, currentPassword, newPassword) => {
       message: "Contraseña actualizada exitosamente",
     };
   } catch (error) {
-    await client.query("ROLLBACK");
     console.error("Error in changePassword service:", error);
 
     return {
       success: false,
-      message: error.message || "Error interno del servidor",
+      message: "No se pudo cambiar la contraseña. Intenta de nuevo.",
     };
-  } finally {
-    client.release();
   }
 };
 

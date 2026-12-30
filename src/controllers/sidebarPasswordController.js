@@ -52,7 +52,7 @@ const changePassword = async (req, res) => {
     console.error("Error in changePassword controller:", error);
     res.status(500).json({
       success: false,
-      message: error.message || "Error al cambiar la contraseña",
+      message: "Error al cambiar la contraseña",
     });
   }
 };

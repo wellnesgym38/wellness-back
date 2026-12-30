@@ -828,7 +828,6 @@ const getSaleDetails = async (saleId, saleType) => {
         `SELECT 
           dp.*,
           p.nombre,
-          p.precio_venta as precio_unitario,
           (dp.cantidad * dp.precio_unitario) as subtotal
          FROM detalle_venta_productos dp
          INNER JOIN productos p ON dp.producto_id = p.id
@@ -877,7 +876,7 @@ const getSaleDetails = async (saleId, saleType) => {
           ser.nombre,
           ins.fecha_inicio,
           ins.fecha_vencimiento,
-          ser.precio,
+          dvs.precio as subtotal,
           (SELECT COUNT(*) FROM detalle_venta_servicios WHERE venta_servicio_id = $1::int) as cantidad
          FROM detalle_venta_servicios dvs
          INNER JOIN inscripciones ins ON dvs.inscripcion_id = ins.id
@@ -1108,11 +1107,12 @@ const anularVenta = async (saleId, saleType, actor) => {
         ventaIdNum,
       ]);
     } else {
-      const descripcion = (venta.descripcion_descuento || "").toLowerCase();
+      // Texto exacto que escribe PendientesService. Con "contiene abono", una
+      // venta normal cuyo motivo de descuento dijera "abono" se trataba como
+      // abono y su inscripción seguía activa tras anularla.
       esAbono =
-        descripcion.includes("pago de deuda") ||
-        descripcion.includes("abono") ||
-        (venta.detalle_pago || "").toLowerCase().includes("pago de deuda");
+        (venta.descripcion_descuento || "").trim().toLowerCase() ===
+        "pago de deuda pendiente";
 
       if (esAbono) {
         const detalleResult = await client.query(
@@ -1131,6 +1131,7 @@ const anularVenta = async (saleId, saleType, actor) => {
            INNER JOIN detalle_venta_servicios dvs ON vs.id = dvs.venta_servicio_id
            INNER JOIN pagos_pendientes pp ON pp.venta_servicio_id = vs.id
            WHERE dvs.inscripcion_id = $1::int AND vs.id != $2::int
+           ORDER BY vs.id
            LIMIT 1`,
           [inscripcionId, ventaIdNum]
         );
@@ -1143,7 +1144,8 @@ const anularVenta = async (saleId, saleType, actor) => {
             `UPDATE pagos_pendientes
              SET monto_pagado = monto_pagado - $1,
                  monto_pendiente = monto_pendiente + $1,
-                 estado = 'pendiente',
+                 estado = CASE WHEN estado = 'cancelado'
+                               THEN 'cancelado' ELSE 'pendiente' END,
                  fecha_ultima_actualizacion = TIMEZONE('America/La_Paz', NOW())
              WHERE id = $2::int`,
             [montoAbono, pagoPendienteId]
@@ -1167,6 +1169,30 @@ const anularVenta = async (saleId, saleType, actor) => {
         const inscripcionIds = detallesResult.rows
           .map((r) => r.inscripcion_id)
           .filter((id) => id != null);
+
+        // Un plan multisucursal crea una inscripción por sucursal, pero solo
+        // una está en el detalle: sin esto el cliente seguía entrando en las
+        // demás sucursales después de anular la venta.
+        if (inscripcionIds.length > 0) {
+          const hermanas = await client.query(
+            `SELECT DISTINCT h.id
+             FROM inscripciones i
+             INNER JOIN servicios s ON s.id = i.servicio_id
+             INNER JOIN inscripciones h
+               ON h.persona_id = i.persona_id
+              AND h.servicio_id = i.servicio_id
+              AND h.fecha_inicio = i.fecha_inicio
+              AND h.fecha_vencimiento = i.fecha_vencimiento
+              AND h.sucursal_id <> i.sucursal_id
+              AND h.id > i.id
+             WHERE i.id = ANY($1::int[])
+               AND s.multisucursal = TRUE
+               AND NOT EXISTS (SELECT 1 FROM detalle_venta_servicios d
+                               WHERE d.inscripcion_id = h.id)`,
+            [inscripcionIds]
+          );
+          inscripcionIds.push(...hermanas.rows.map((r) => r.id));
+        }
 
         if (inscripcionIds.length > 0) {
           const ventasAsociadasResult = await client.query(

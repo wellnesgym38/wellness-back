@@ -396,7 +396,7 @@ exports.toggleEmployeeStatus = async (id) => {
   const result = await query(
     `UPDATE empleados 
      SET estado = CASE WHEN estado = 1 THEN 0 ELSE 1 END 
-     WHERE id = $1 
+     WHERE id = $1 AND estado IN (0, 1)
      RETURNING id, estado`,
     [id]
   );

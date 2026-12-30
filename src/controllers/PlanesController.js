@@ -145,6 +145,9 @@ class PlanesController {
   async getProductoById(req, res) {
     try {
       const { id } = req.params;
+      if (!/^\d{1,9}$/.test(id)) {
+        return res.status(404).json({ error: "Producto no encontrado" });
+      }
       const producto = await planesService.getProductoById(id);
       if (!producto) {
         return res.status(404).json({ error: "Producto no encontrado" });

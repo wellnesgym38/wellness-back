@@ -1,5 +1,5 @@
-const { query } = require("../../db");
-const { ahoraLaPaz } = require("../utils/fechas");
+const { query, pool } = require("../../db");
+const { ahoraLaPaz, hoyLaPaz } = require("../utils/fechas");
 
 // ============================================
 // HELPER: DÍA DE LA SEMANA EN BD (1=Lunes, 7=Domingo)
@@ -336,7 +336,7 @@ exports.getAccessLogs = async (
     sql += ` AND ${whereClauses.join(" AND ")}`;
   }
 
-  const safeLimit = Number.isNaN(Number(limit)) ? 100 : Number(limit);
+  const safeLimit = Math.min(1000, Math.max(1, parseInt(limit, 10) || 100));
   sql += ` ORDER BY ra.fecha DESC LIMIT ${safeLimit}`;
 
   const result = await query(sql, params);
@@ -588,11 +588,11 @@ exports.searchMembers = async (searchTerm, typeFilter = "all", branchId) => {
         ) as servicios
       FROM personas p
       LEFT JOIN candidatas c ON p.id = c.persona_id AND c.rn_por_tipo = 1
-      WHERE ${buildPersonSearchWhere("p", 1)}
+      WHERE p.estado = 0 AND ${buildPersonSearchWhere("p", 1)}
     `;
 
     if (typeFilter === "all") {
-      clientSql += ` AND NOT EXISTS (SELECT 1 FROM empleados e WHERE e.persona_id = p.id)`;
+      clientSql += ` AND NOT EXISTS (SELECT 1 FROM empleados e WHERE e.persona_id = p.id AND e.estado IN (0, 1))`;
     }
 
     clientSql += ` GROUP BY p.id`;
@@ -676,7 +676,7 @@ exports.searchMembers = async (searchTerm, typeFilter = "all", branchId) => {
         ) as empleado_info
       FROM personas p
       INNER JOIN empleados e ON p.id = e.persona_id
-      WHERE ${buildPersonSearchWhere("p", 1)}
+      WHERE e.estado IN (0, 1) AND ${buildPersonSearchWhere("p", 1)}
       ${branchCond}
     `;
 
@@ -697,40 +697,6 @@ exports.searchMembers = async (searchTerm, typeFilter = "all", branchId) => {
 // ============================================
 // MULTISUCURSAL HELPER
 // ============================================
-const getLatestMultisucursalInscriptions = async (
-  personId,
-  serviceId,
-  fechaInicio,
-  fechaVencimiento
-) => {
-  const result = await query(
-    `
-    WITH ranked_inscriptions AS (
-      SELECT 
-        i.id, 
-        i.sucursal_id, 
-        i.ingresos_disponibles,
-        ROW_NUMBER() OVER (PARTITION BY i.sucursal_id ORDER BY i.fecha_inicio DESC, i.id DESC) as rn
-      FROM inscripciones i
-      INNER JOIN servicios s ON i.servicio_id = s.id
-      WHERE i.persona_id = $1 
-      AND i.servicio_id = $2
-      AND i.fecha_inicio = $3
-      AND i.fecha_vencimiento = $4
-      AND i.estado = 1
-      AND s.multisucursal = true
-    )
-    SELECT id, sucursal_id, ingresos_disponibles
-    FROM ranked_inscriptions
-    WHERE rn = 1
-    ORDER BY id DESC
-    `,
-    [personId, serviceId, fechaInicio, fechaVencimiento]
-  );
-
-  return result.rows;
-};
-
 // ============================================
 // CHECK PAGOS PENDIENTES
 // ============================================
@@ -774,8 +740,11 @@ const checkPagosPendientes = async (personId) => {
 // ============================================
 // CHECK: YA INGRESÓ HOY (por inscripción)
 // ============================================
-const checkYaIngresóHoy = async (inscripcionId) => {
-  const result = await query(
+const motivoYaIngreso = (previo) =>
+  `Ya se ingresó una vez hoy a ${previo.sucursal_nombre} con esta inscripción`;
+
+const checkYaIngresóHoy = async (inscripcionId, db = { query }) => {
+  const result = await db.query(
     `
     SELECT 
       ra.id,
@@ -784,7 +753,20 @@ const checkYaIngresóHoy = async (inscripcionId) => {
       TO_CHAR(ra.fecha, 'HH24:MI') AS hora_ingreso
     FROM registros_acceso ra
     INNER JOIN sucursales s ON ra.sucursal_id = s.id
-    WHERE ra.inscripcion_id = $1
+    -- En un plan multisucursal cuenta el ingreso en cualquier sucursal
+    WHERE ra.inscripcion_id IN (
+        SELECT h.id
+        FROM inscripciones i
+        INNER JOIN servicios s2 ON s2.id = i.servicio_id
+        INNER JOIN inscripciones h
+          ON h.id = i.id
+          OR (s2.multisucursal = TRUE
+              AND h.persona_id = i.persona_id
+              AND h.servicio_id = i.servicio_id
+              AND h.fecha_inicio = i.fecha_inicio
+              AND h.fecha_vencimiento = i.fecha_vencimiento)
+        WHERE i.id = $1
+      )
       AND ra.tipo_persona = 'cliente'
       AND ra.estado = 'exitoso'
       AND ra.fecha >= TIMEZONE('America/La_Paz', NOW())::date AND ra.fecha < TIMEZONE('America/La_Paz', NOW())::date + 1
@@ -828,17 +810,19 @@ exports.registerClientAccess = async (
     `
     SELECT
       i.*,
+      TO_CHAR(i.fecha_vencimiento, 'YYYY-MM-DD') AS vencimiento_ymd,
       s.id as servicio_real_id,
       s.nombre as servicio_nombre, 
       s.multisucursal,
       s.numero_ingresos as servicio_ingresos_ilimitados,
       p.nombres AS persona_nombres,
       p.apellidos AS persona_apellidos,
-      p.ci AS persona_ci
+      p.ci AS persona_ci,
+      p.estado AS persona_estado
     FROM inscripciones i
     INNER JOIN servicios s ON i.servicio_id = s.id
     INNER JOIN personas p ON i.persona_id = p.id
-    WHERE i.persona_id = $1 AND i.id = $2
+    WHERE i.persona_id = $1 AND i.id = $2 AND i.estado = 1
     AND (i.sucursal_id = $3 OR s.multisucursal = TRUE)
   `,
     [personId, serviceId, branchId]
@@ -855,8 +839,8 @@ exports.registerClientAccess = async (
     servicioId,
     detalle,
     estado,
-  }) => {
-    const logInsert = await query(
+  }, db = { query }) => {
+    const logInsert = await db.query(
       `
       INSERT INTO registros_acceso 
       (persona_id, servicio_id, inscripcion_id, detalle, estado, sucursal_id, usuario_registro_id, fecha, tipo_persona)
@@ -887,18 +871,18 @@ exports.registerClientAccess = async (
 
   if (client.rows.length === 0) {
     const servicioInfo = await query(
-      `SELECT s.nombre 
+      `SELECT s.id, s.nombre
        FROM servicios s
        INNER JOIN inscripciones i ON i.servicio_id = s.id
-       WHERE i.id = $1`,
-      [serviceId]
+       WHERE i.id = $1 AND i.persona_id = $2`,
+      [serviceId, personId]
     );
     const nombreServicio = servicioInfo.rows[0]?.nombre || "Desconocido";
     const detalle = `Acceso denegado - Inscripción no válida para esta sucursal (${nombreServicio})`;
 
     const log = await insertLogAndReturn({
-      inscripcionId: serviceId,
-      servicioId: servicioInfo.rows[0] ? serviceId : null,
+      inscripcionId: servicioInfo.rows[0] ? serviceId : null,
+      servicioId: servicioInfo.rows[0]?.id ?? null,
       detalle,
       estado: "denegado",
     });
@@ -916,13 +900,30 @@ exports.registerClientAccess = async (
   const memberName = `${inscription.persona_nombres} ${inscription.persona_apellidos}`;
   const memberCi = inscription.persona_ci;
 
-  const isUnlimitedService = inscription.servicio_ingresos_ilimitados === null;
+  // Sin límite: el servicio lo es, o lo era cuando se vendió
+  const isUnlimitedService =
+    inscription.servicio_ingresos_ilimitados === null ||
+    inscription.ingresos_disponibles === null;
+
+  const denegar = async (motivo) => {
+    const log = await insertLogAndReturn({
+      inscripcionId,
+      servicioId: inscription.servicio_real_id,
+      detalle: `Acceso denegado - ${motivo}`,
+      estado: "denegado",
+    });
+    log.memberName = memberName;
+    log.ci = memberCi;
+    return { success: false, message: motivo, log };
+  };
+
+  if (inscription.persona_estado !== 0) {
+    return denegar("Cliente eliminado del sistema");
+  }
 
   if (inscription.estado_inscripcion !== "activo") {
     const motivo =
-      inscription.fecha_vencimiento &&
-      inscription.fecha_vencimiento.toISOString().slice(0, 10) <
-        new Date().toISOString().slice(0, 10)
+      inscription.vencimiento_ymd && inscription.vencimiento_ymd < hoyLaPaz()
         ? `Servicio ${inscription.servicio_nombre} vencido`
         : `Servicio ${inscription.servicio_nombre} sin ingresos disponibles o inactivo`;
 
@@ -947,7 +948,7 @@ exports.registerClientAccess = async (
     const ingresoPrevio = ingresoPrevioHoy;
 
     if (ingresoPrevio) {
-      const motivo = `Ya se ingresó una vez hoy a ${ingresoPrevio.sucursal_nombre} con esta inscripción`;
+      const motivo = motivoYaIngreso(ingresoPrevio);
       const detalle = `Acceso denegado - ${motivo}`;
 
       const log = await insertLogAndReturn({
@@ -996,92 +997,96 @@ exports.registerClientAccess = async (
   }
 
   let remainingVisits = 0;
-  let latestMultisucursalInscriptions = [];
+  let inscripcionesDescontadas = 1;
+  let log;
 
-  if (!isUnlimitedService) {
-    // Descontar el ingreso, leer lo que queda y desactivar si llegó a 0 en
-    // UNA sola consulta (antes eran 3, más una por cada sucursal).
-    // Multisucursal: se descuenta en la última inscripción de cada sucursal.
-    const descuento = inscription.multisucursal
-      ? await query(
+  if (isUnlimitedService) {
+    log = await insertLogAndReturn({
+      inscripcionId,
+      servicioId: inscription.servicio_real_id,
+      detalle: `Acceso exitoso - ${inscription.servicio_nombre} (Ingresos ilimitados)`,
+      estado: "exitoso",
+    });
+  } else {
+    // Volver a comprobar, descontar y registrar van juntos y de a uno por
+    // persona: dos lecturas de huella a la vez (o en dos sucursales)
+    // descontaban dos ingresos o dejaban pasar con 0 disponibles.
+    const cliente = await pool.connect();
+    let rechazo = null;
+    try {
+      await cliente.query("BEGIN");
+      await cliente.query("SELECT pg_advisory_xact_lock(7101, $1::int)", [
+        personId,
+      ]);
+
+      const previo = await checkYaIngresóHoy(serviceId, cliente);
+      if (previo) {
+        rechazo = motivoYaIngreso(previo);
+      } else {
+        // Multisucursal: hay una inscripción por sucursal para la misma
+        // compra; el ingreso se descuenta (y se agota) en todas.
+        const descuento = await cliente.query(
           `
-          WITH ranked_inscriptions AS (
-            SELECT
-              i.id,
-              ROW_NUMBER() OVER (PARTITION BY i.sucursal_id ORDER BY i.fecha_inicio DESC, i.id DESC) as rn
+          WITH usada AS (
+            SELECT i.id, i.persona_id, i.servicio_id, i.sucursal_id,
+                   i.fecha_inicio, i.fecha_vencimiento, s.multisucursal
             FROM inscripciones i
-            INNER JOIN servicios s ON i.servicio_id = s.id
-            WHERE i.persona_id = $1
-            AND i.servicio_id = $2
-            AND i.fecha_inicio = $3
-            AND i.fecha_vencimiento = $4
-            AND i.estado = 1
-            AND s.multisucursal = true
+            INNER JOIN servicios s ON s.id = i.servicio_id
+            WHERE i.id = $1
+              AND i.estado = 1
+              AND i.estado_inscripcion = 'activo'
+              AND i.ingresos_disponibles > 0
           )
-          UPDATE inscripciones
-          SET ingresos_disponibles = ingresos_disponibles - 1,
+          UPDATE inscripciones h
+          SET ingresos_disponibles = GREATEST(h.ingresos_disponibles - 1, 0),
               estado_inscripcion = CASE
-                WHEN id = $5 AND ingresos_disponibles - 1 <= 0 THEN 'inactivo'
-                ELSE estado_inscripcion
+                WHEN h.ingresos_disponibles - 1 <= 0 THEN 'inactivo'
+                ELSE h.estado_inscripcion
               END
-          WHERE id IN (SELECT id FROM ranked_inscriptions WHERE rn = 1)
-          RETURNING id, sucursal_id, ingresos_disponibles
-          `,
-          [
-            personId,
-            inscription.servicio_real_id,
-            inscription.fecha_inicio,
-            inscription.fecha_vencimiento,
-            serviceId,
-          ]
-        )
-      : await query(
-          `
-          UPDATE inscripciones
-          SET ingresos_disponibles = ingresos_disponibles - 1,
-              estado_inscripcion = CASE
-                WHEN ingresos_disponibles - 1 <= 0 THEN 'inactivo'
-                ELSE estado_inscripcion
-              END
-          WHERE id = $1
-          RETURNING id, sucursal_id, ingresos_disponibles
+          FROM usada u
+          WHERE h.id = u.id
+             OR (u.multisucursal = TRUE
+                 AND h.persona_id = u.persona_id
+                 AND h.servicio_id = u.servicio_id
+                 AND h.sucursal_id <> u.sucursal_id
+                 AND h.fecha_inicio = u.fecha_inicio
+                 AND h.fecha_vencimiento = u.fecha_vencimiento
+                 AND h.estado = 1
+                 AND h.estado_inscripcion = 'activo')
+          RETURNING h.id, h.ingresos_disponibles
           `,
           [serviceId]
         );
 
-    if (inscription.multisucursal) {
-      latestMultisucursalInscriptions = descuento.rows;
+        const propia = descuento.rows.find(
+          (r) => Number(r.id) === Number(serviceId)
+        );
+        if (!propia) {
+          rechazo = `Servicio ${inscription.servicio_nombre} sin ingresos disponibles o inactivo`;
+        } else {
+          remainingVisits = propia.ingresos_disponibles || 0;
+          inscripcionesDescontadas = descuento.rows.length;
+          log = await insertLogAndReturn(
+            {
+              inscripcionId,
+              servicioId: inscription.servicio_real_id,
+              detalle: `Acceso exitoso - ${inscription.servicio_nombre} (Visitas restantes: ${remainingVisits})`,
+              estado: "exitoso",
+            },
+            cliente
+          );
+        }
+      }
+      await cliente.query("COMMIT");
+    } catch (error) {
+      await cliente.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      cliente.release();
     }
 
-    const propia = descuento.rows.find((r) => Number(r.id) === Number(serviceId));
-    if (propia) {
-      remainingVisits = propia.ingresos_disponibles || 0;
-    } else {
-      // No debería pasar: la inscripción usada no estaba entre las últimas
-      const r = await query(
-        `UPDATE inscripciones
-         SET estado_inscripcion = CASE
-               WHEN COALESCE(ingresos_disponibles, 0) <= 0 THEN 'inactivo'
-               ELSE estado_inscripcion
-             END
-         WHERE id = $1
-         RETURNING ingresos_disponibles`,
-        [serviceId]
-      );
-      remainingVisits = r.rows[0]?.ingresos_disponibles || 0;
-    }
+    if (rechazo) return denegar(rechazo);
   }
-
-  const detailMessage = isUnlimitedService
-    ? `Acceso exitoso - ${inscription.servicio_nombre} (Ingresos ilimitados)`
-    : `Acceso exitoso - ${inscription.servicio_nombre} (Visitas restantes: ${remainingVisits})`;
-
-  const log = await insertLogAndReturn({
-    inscripcionId,
-    servicioId: inscription.servicio_real_id,
-    detalle: detailMessage,
-    estado: "exitoso",
-  });
   log.memberName = memberName;
   log.ci = memberCi;
 
@@ -1092,9 +1097,7 @@ exports.registerClientAccess = async (
     message: `Acceso registrado para ${inscription.servicio_nombre}`,
     remainingVisits: isUnlimitedService ? null : remainingVisits,
     isMultisucursal: inscription.multisucursal,
-    updatedInscriptionsCount: inscription.multisucursal
-      ? latestMultisucursalInscriptions.length
-      : 1,
+    updatedInscriptionsCount: inscripcionesDescontadas,
     tieneDeuda: pagoPendiente !== null,
     deudaInfo: pagoPendiente
       ? {
@@ -1132,13 +1135,13 @@ const getEmployeeScheduleForToday = async (employeeId) => {
   const diaSemanaActual = dayResult.rows[0].dia;
 
   const horarioResult = await query(
-    `SELECT hora_ingreso, hora_salida
+    `SELECT MIN(hora_ingreso) AS hora_ingreso, MAX(hora_salida) AS hora_salida
      FROM horarios_empleado
      WHERE empleado_id = $1 AND dia_semana = $2`,
     [employeeId, diaSemanaActual]
   );
 
-  if (horarioResult.rows.length > 0) {
+  if (horarioResult.rows[0]?.hora_ingreso) {
     return horarioResult.rows[0];
   }
 
@@ -1262,7 +1265,12 @@ const cerrarEntradaHuerfana = async ({
       'exitoso', 
       $3, 
       $4, 
-      (($5::date) + TIMEZONE('America/La_Paz', NOW())::time),
+      -- Siempre después de la entrada: si quedaba antes, la entrada seguía
+      -- abierta y se repetía el "Sin Marcar" cada día
+      GREATEST(
+        ($5::date + TIMEZONE('America/La_Paz', NOW())::time)::timestamptz,
+        (SELECT fecha FROM registros_acceso WHERE id = $6) + INTERVAL '1 second'
+      ),
       'empleado'
     )
     `,
@@ -1272,6 +1280,7 @@ const cerrarEntradaHuerfana = async ({
       branchId || entrada.sucursal_id,
       userId || entrada.usuario_registro_id,
       entrada.fecha_dia,
+      entrada.id,
     ]
   );
 
@@ -1321,6 +1330,9 @@ exports.registerEmployeeCheckIn = async (employeeId, branchId, userId) => {
   }
 
   const emp = employee.rows[0];
+  if (emp.estado !== 1) {
+    throw new Error("El empleado está inactivo en el sistema");
+  }
 
   const { estado } = await getEmployeeEstadoHoy(emp.persona_id);
 
@@ -1476,6 +1488,9 @@ exports.registerEmployeeCheckOut = async (employeeId, branchId, userId) => {
   }
 
   const emp = employee.rows[0];
+  if (emp.estado !== 1) {
+    throw new Error("El empleado está inactivo en el sistema");
+  }
 
   const rol = emp.rol;
   const requiereHorario = rolRequiereHorario(rol);
@@ -1630,6 +1645,13 @@ const normalizeCI = (ci) => {
     .replace(/^0+/, "");
   return base;
 };
+// La misma normalización, en SQL, para el CI guardado
+const CI_NORMALIZADO_SQL = `LTRIM(REGEXP_REPLACE(SPLIT_PART(TRIM(p.ci), '-', 1), '[\\s.]', '', 'g'), '0')`;
+
+// Clientes vigentes o empleados (los empleados tienen su persona en estado 1)
+const PERSONA_HABILITADA_SQL = `(p.estado = 0 OR EXISTS (
+  SELECT 1 FROM empleados e WHERE e.persona_id = p.id AND e.estado IN (0, 1)
+))`;
 
 // ============================================
 // REGISTER ACCESS BY FINGERPRINT (flujo automático)
@@ -1642,44 +1664,42 @@ exports.registerAccessByFingerprint = async (ci, branchId, userId) => {
     throw new Error("CI requerido");
   }
 
-  console.log(
-    `🔍 [FINGERPRINT] CI recibido: "${rawCi}" → normalizado: "${normalizedCi}"`
-  );
-
   // 1. Buscar persona por CI con match tolerante y fallback por sufijo
   let personaResult = await query(
-    `SELECT id, nombres, apellidos, ci
-     FROM personas
-     WHERE (
-         TRIM(ci) = $1
-         OR REGEXP_REPLACE(TRIM(ci), '[\\s.\\-]', '', 'g') = $2
-       )
-     LIMIT 1`,
+    `SELECT p.id, p.nombres, p.apellidos, p.ci, TRIM(p.ci) = $1 AS exacto
+     FROM personas p
+     WHERE (TRIM(p.ci) = $1 OR ${CI_NORMALIZADO_SQL} = $2)
+       AND ${PERSONA_HABILITADA_SQL}
+     ORDER BY exacto DESC, p.id
+     LIMIT 2`,
     [rawCi, normalizedCi]
   );
 
-  if (personaResult.rows.length === 0 && normalizedCi.length >= 6) {
+  // Dos personas con el mismo número y distinta extensión: no se adivina
+  if (personaResult.rows.length === 2 && !personaResult.rows[0].exacto) {
+    return {
+      success: false,
+      mode: "not_found",
+      message: `Hay más de una persona con CI ${rawCi}. Regístrala manualmente.`,
+    };
+  }
+
+  // El lector puede anteponer dígitos al CI
+  if (personaResult.rows.length === 0 && normalizedCi.length > 8) {
     const suffix = normalizedCi.slice(-8);
     personaResult = await query(
-      `SELECT id, nombres, apellidos, ci
-       FROM personas
-       WHERE REGEXP_REPLACE(TRIM(ci), '[\\s.\\-]', '', 'g') LIKE $1
-       LIMIT 1`,
-      [`%${suffix}`]
+      `SELECT p.id, p.nombres, p.apellidos, p.ci
+       FROM personas p
+       WHERE ${CI_NORMALIZADO_SQL} = $1
+         AND ${PERSONA_HABILITADA_SQL}
+       LIMIT 2`,
+      [suffix]
     );
-
-    if (personaResult.rows.length > 0) {
-      console.log(
-        `⚠️ [FINGERPRINT] Match por sufijo: "${rawCi}" → persona CI "${personaResult.rows[0].ci}"`
-      );
-    }
+    // Solo si no hay duda de quién es: con varias coincidencias entraba otra
+    if (personaResult.rows.length > 1) personaResult = { rows: [] };
   }
 
   if (personaResult.rows.length === 0) {
-    console.warn(
-      `❌ [FINGERPRINT] No se encontró persona para CI "${rawCi}" (normalizado: "${normalizedCi}")`
-    );
-
     const isPlaceholder =
       /^(\d)\1{5,}$/.test(normalizedCi) || normalizedCi.length < 5;
 
@@ -1694,10 +1714,6 @@ exports.registerAccessByFingerprint = async (ci, branchId, userId) => {
 
   const persona = personaResult.rows[0];
   const memberName = `${persona.nombres} ${persona.apellidos}`.trim();
-
-  console.log(
-    `✅ [FINGERPRINT] Persona encontrada: ${memberName} (CI BD: ${persona.ci})`
-  );
 
   // Servicios del cliente: se piden a la vez que la consulta de empleado
   // (si resulta ser empleado, simplemente no se usan)
@@ -1789,7 +1805,8 @@ exports.registerAccessByFingerprint = async (ci, branchId, userId) => {
          ELSE 'out' 
        END AS estado_actual
      FROM empleados e
-     WHERE e.persona_id = $1
+     WHERE e.persona_id = $1 AND e.estado IN (0, 1)
+     ORDER BY e.estado DESC, e.id DESC
      LIMIT 1`,
     [persona.id]
   );

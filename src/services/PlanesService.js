@@ -68,7 +68,7 @@ class PlanesService {
           ) AS "specificDaysRaw"
         FROM servicios s
         LEFT JOIN horarios_servicio hs ON s.id = hs.servicio_id
-        WHERE s.estado IN (0, 1, 2)
+        WHERE s.estado IN (0, 1)
         GROUP BY s.id
         ORDER BY s.nombre
       `);
@@ -223,8 +223,8 @@ class PlanesService {
           tipo_duracion = $5,
           cantidad_duracion = $6,
           multisucursal = $7,
-          estado = $8
-        WHERE id = $9
+          estado = COALESCE($8, estado)
+        WHERE id = $9 AND estado IN (0, 1)
         RETURNING id, nombre
         `,
         [
@@ -235,7 +235,9 @@ class PlanesService {
           planData.tipoDuracion,
           planData.cantidadDuracion,
           planData.multisucursal || false,
-          planData.estado || 1,
+          [0, 1].includes(Number(planData.estado ?? NaN))
+            ? Number(planData.estado)
+            : null,
           id,
         ]
       );
@@ -278,7 +280,7 @@ class PlanesService {
         WHEN estado = 1 THEN 0 
         ELSE 1 
       END
-      WHERE id = $1
+      WHERE id = $1 AND estado IN (0, 1)
       RETURNING id, nombre, estado
       `,
       [id]
@@ -438,6 +440,7 @@ class PlanesService {
       LEFT JOIN producto_sucursal ps ON p.id = ps.producto_id
       WHERE p.id = $1
         AND p.estado = 1
+        AND p.landing = TRUE
       GROUP BY p.id
       `,
       [id]

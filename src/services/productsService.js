@@ -186,6 +186,7 @@ const createProduct = async (data) => {
       } else {
         stock = stock !== undefined && stock !== null ? parseInt(stock) : 0;
         if (isNaN(stock)) stock = 0;
+        if (stock < 0) throw new Error("El stock no puede ser negativo");
       }
 
       const stockMinimo = stock_minimo_por_sucursal?.[sucursalId];
@@ -234,6 +235,12 @@ const updateProduct = async (id, data) => {
   try {
     await client.query("BEGIN");
 
+    const existe = await client.query(
+      `SELECT id FROM productos WHERE id = $1 AND estado IN (0, 1) FOR UPDATE`,
+      [id]
+    );
+    if (existe.rows.length === 0) throw new Error("Producto no encontrado");
+
     const imagenBuffer = dataUrlToBuffer(imagen);
 
     // Si llega la URL de la imagen actual, la imagen no cambió
@@ -278,6 +285,7 @@ const updateProduct = async (id, data) => {
       } else {
         stock = stock !== undefined && stock !== null ? parseInt(stock) : 0;
         if (isNaN(stock)) stock = 0;
+        if (stock < 0) throw new Error("El stock no puede ser negativo");
       }
 
       const stockMinimo = stock_minimo_por_sucursal?.[sucursalId];
@@ -318,7 +326,7 @@ const toggleProductStatus = async (id) => {
   const result = await query(
     `UPDATE productos 
      SET estado = CASE WHEN estado = 1 THEN 0 ELSE 1 END 
-     WHERE id = $1 
+     WHERE id = $1 AND estado IN (0, 1)
      RETURNING id`,
     [id]
   );
@@ -337,7 +345,7 @@ const toggleProductLanding = async (id) => {
   const result = await query(
     `UPDATE productos 
      SET landing = NOT landing 
-     WHERE id = $1 
+     WHERE id = $1 AND estado IN (0, 1)
      RETURNING id`,
     [id]
   );

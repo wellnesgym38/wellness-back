@@ -15,7 +15,7 @@ exports.getPagosPendientes = async (sucursalId) => {
       p.nombres,
       p.apellidos,
       p.ci,
-      s.nombre as "servicioNombre",
+      det.servicios as "servicioNombre",
       pp.monto_total as "montoTotal",
       pp.monto_pagado as "montoPagado",
       pp.monto_pendiente as "montoPendiente",
@@ -25,10 +25,15 @@ exports.getPagosPendientes = async (sucursalId) => {
     FROM pagos_pendientes pp
     INNER JOIN personas p ON pp.persona_id = p.id
     INNER JOIN ventas_servicios vs ON pp.venta_servicio_id = vs.id
-    INNER JOIN detalle_venta_servicios dvs ON vs.id = dvs.venta_servicio_id
-    INNER JOIN inscripciones i ON dvs.inscripcion_id = i.id
-    INNER JOIN servicios s ON i.servicio_id = s.id
-    WHERE pp.estado = 'pendiente' AND i.sucursal_id = $1
+    -- Una fila por deuda, aunque la venta tenga varios servicios o personas
+    INNER JOIN LATERAL (
+      SELECT STRING_AGG(DISTINCT s.nombre, ', ') AS servicios
+      FROM detalle_venta_servicios dvs
+      INNER JOIN inscripciones i ON dvs.inscripcion_id = i.id
+      INNER JOIN servicios s ON i.servicio_id = s.id
+      WHERE dvs.venta_servicio_id = vs.id
+    ) det ON TRUE
+    WHERE pp.estado = 'pendiente' AND vs.sucursal_id = $1
     ORDER BY pp.fecha_inscripcion DESC
   `, [sucursalId]);
   
@@ -96,6 +101,18 @@ exports.registrarPago = async (pagoId, pagoData) => {
 
     if (!(montoPagadoNuevo > 0)) {
       throw new Error("El monto pagado debe ser mayor a 0");
+    }
+
+    if (pagoData.formaPago === "mixto") {
+      const efectivo = Number(pagoData.montoEfectivo);
+      const qr = Number(pagoData.montoQr);
+      if (
+        !(efectivo >= 0) ||
+        !(qr >= 0) ||
+        Math.abs(efectivo + qr - montoPagadoNuevo) > 0.01
+      ) {
+        throw new Error("Efectivo y QR deben sumar el monto a pagar");
+      }
     }
 
     const nuevoMontoPagado = round2(montoPagadoActual + montoPagadoNuevo);

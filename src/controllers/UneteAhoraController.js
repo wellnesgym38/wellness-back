@@ -62,6 +62,19 @@ class UneteAhoraController {
         }
       }
 
+      for (const campo of Object.keys(largos)) {
+        usuarioData[campo] = usuarioData[campo].trim();
+      }
+
+      if (
+        usuarioData.fechaNacimiento != null &&
+        typeof usuarioData.fechaNacimiento !== "string"
+      ) {
+        return res.status(400).json({
+          error: "Formato de fecha inválido. Use YYYY-MM-DD",
+        });
+      }
+
       // Validar formato de fecha SOLO si fue proporcionada
       if (usuarioData.fechaNacimiento && usuarioData.fechaNacimiento.trim() !== "") {
         const fechaRegex = /^\d{4}-\d{2}-\d{2}$/;

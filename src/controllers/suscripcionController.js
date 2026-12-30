@@ -22,7 +22,6 @@ const getEstadoSuscripcion = async (req, res) => {
     ) {
       return res.status(503).json({
         error: "Error de conexión a la base de datos",
-        code: error.code,
         message: "El servicio de base de datos no está disponible",
       });
     }
@@ -30,7 +29,6 @@ const getEstadoSuscripcion = async (req, res) => {
     // Para otros errores, devolver 500
     res.status(500).json({
       error: "Error al verificar estado de suscripción",
-      message: error.message,
     });
   }
 };

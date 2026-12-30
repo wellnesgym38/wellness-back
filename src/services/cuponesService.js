@@ -1,4 +1,5 @@
 const { query, pool } = require("../../db");
+const { hoyLaPaz } = require("../utils/fechas");
 
 // ============================================
 // GET ALL CUPONES
@@ -104,7 +105,7 @@ const createCupon = async (data) => {
         tipo,
         valor,
         descripcion || null,
-        fechaInicio || new Date().toISOString().split("T")[0],
+        fechaInicio || hoyLaPaz(),
         fechaExpiracion,
         usosMaximos || 0,
         aplicaServicios,
@@ -170,7 +171,7 @@ const updateCupon = async (id, data) => {
         tipo,
         valor,
         descripcion || null,
-        fechaInicio || new Date().toISOString().split("T")[0],
+        fechaInicio || hoyLaPaz(),
         fechaExpiracion,
         usosMaximos || 0,
         aplicaServicios,

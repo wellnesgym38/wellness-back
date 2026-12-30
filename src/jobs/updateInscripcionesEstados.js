@@ -75,7 +75,17 @@ async function actualizarEstadosInscripciones(db = pool) {
           AND i2.id > i.id
           AND i2.estado = $1
           AND s2.tipo_servicio_id IS NOT DISTINCT FROM s.tipo_servicio_id
-          AND (i2.sucursal_id = i.sucursal_id OR s2.multisucursal = TRUE)
+          -- Si cualquiera de las dos vale en todas las sucursales, compiten
+          AND (i2.sucursal_id = i.sucursal_id
+               OR s2.multisucursal = TRUE OR s.multisucursal = TRUE)
+          -- Las filas de la misma compra en otras sucursales no se reemplazan
+          AND NOT (
+            s.multisucursal = TRUE
+            AND i2.servicio_id = i.servicio_id
+            AND i2.sucursal_id <> i.sucursal_id
+            AND i2.fecha_inicio = i.fecha_inicio
+            AND i2.fecha_vencimiento = i.fecha_vencimiento
+          )
           AND i2.fecha_inicio <= $2::date
           AND i2.fecha_vencimiento >= $2::date
       )

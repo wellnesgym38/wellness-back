@@ -86,12 +86,17 @@ const paramCaja = (req, res, next, valor) => {
 // caja que exista y que sea de la sucursal en la que se está operando.
 const cajaPermitida = async (req, res, next) => {
   try {
-    const campo = ["cajaId", "caja_id"].find(
-      (c) => req.body && req.body[c] !== undefined
-    );
-    if (!campo) return next();
-    const cajaId = Number(req.body[campo]);
-    if (!Number.isInteger(cajaId) || cajaId <= 0) {
+    const enviadas = ["cajaId", "caja_id"]
+      .filter((c) => req.body && req.body[c] !== undefined)
+      .map((c) => Number(req.body[c]));
+    if (enviadas.length === 0) return next();
+    const cajaId = enviadas[0];
+    // Si vienen los dos nombres deben coincidir: se validaba uno solo
+    if (
+      !Number.isInteger(cajaId) ||
+      cajaId <= 0 ||
+      enviadas.some((c) => c !== cajaId)
+    ) {
       return res
         .status(400)
         .json({ message: "Caja inválida", error: "Caja inválida" });
@@ -102,7 +107,7 @@ const cajaPermitida = async (req, res, next) => {
       }
       return next();
     }
-    const r = await query("SELECT sucursal_id FROM cajas WHERE id = $1", [
+    const r = await query("SELECT sucursal_id FROM cajas WHERE id = $1 AND COALESCE(estado, 1) = 1", [
       cajaId,
     ]);
     const sucursal = req.body.sucursalId;

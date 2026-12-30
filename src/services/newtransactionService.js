@@ -181,7 +181,7 @@ exports.getAssignedCashRegister = async (idUsuario, sucursalId) => {
         `
         SELECT c.id
         FROM cajas c
-        WHERE c.sucursal_id = $1
+        WHERE c.sucursal_id = $1 AND COALESCE(c.estado, 1) = 1
         ORDER BY
           CASE
             WHEN c.estado_caja = 'abierta' AND (
@@ -243,6 +243,17 @@ function resolverQrConfirmado(qrSistema, monto_qr) {
   return { sistema, confirmado, diferencia };
 }
 
+// Un monto vacío o inválido dejaba la caja en Bs. 0 sin avisar
+function montoEfectivoValido(monto) {
+  const n = Number(monto);
+  if (monto === null || monto === "" || !Number.isFinite(n) || n < 0) {
+    throw Object.assign(new Error("El monto en efectivo no es válido"), {
+      statusCode: 400,
+    });
+  }
+  return round2(n);
+}
+
 function descripcionQr(accion, { sistema, confirmado, diferencia }) {
   let texto = `${accion} de caja QR: sistema Bs. ${sistema.toFixed(
     2
@@ -279,7 +290,7 @@ exports.openCashRegister = async (
       throw new Error("La caja ya está abierta");
     }
 
-    const montoInicial = round2(monto_inicial);
+    const montoInicial = montoEfectivoValido(monto_inicial);
     const qr = resolverQrConfirmado(caja.total_qr, monto_qr);
 
     await client.query(
@@ -356,7 +367,7 @@ exports.closeCashRegister = async (
       throw new Error("La caja no está abierta");
     }
 
-    const montoFinal = round2(monto_final);
+    const montoFinal = montoEfectivoValido(monto_final);
     const qr = resolverQrConfirmado(caja.total_qr, monto_qr);
 
     await client.query(

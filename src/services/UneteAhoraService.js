@@ -1,4 +1,5 @@
 const { query, pool } = require("../../db");
+const { hoyLaPaz } = require("../utils/fechas");
 
 const inicial = (texto) =>
   texto ? `${String(texto).trim().charAt(0)}.` : "";
@@ -27,6 +28,7 @@ class UneteAhoraService {
           s.nombre as servicio_nombre,
           i.fecha_inicio,
           i.fecha_vencimiento,
+          (i.fecha_vencimiento - $2::date) AS dias_restantes,
           i.ingresos_disponibles,
           i.sucursal_id,
           su.nombre as sucursal_nombre,
@@ -37,7 +39,7 @@ class UneteAhoraService {
          WHERE i.persona_id = $1 
            AND i.estado = 1
          ORDER BY i.fecha_vencimiento DESC, i.id DESC`,
-        [persona.id],
+        [persona.id, hoyLaPaz()],
       );
 
       const todasInscripciones = inscripcionesResult.rows;
@@ -78,11 +80,10 @@ class UneteAhoraService {
         (a, b) => new Date(b.fecha_vencimiento) - new Date(a.fecha_vencimiento),
       );
 
-      const hoy = new Date();
       let tieneInscripcionActiva = false;
       const inscripcionesConEstado = ultimasInscripciones.map((inscripcion) => {
-        const vencimiento = new Date(inscripcion.fecha_vencimiento);
-        const activa = vencimiento >= hoy;
+        // Por día: la que vence hoy todavía sirve
+        const activa = inscripcion.dias_restantes >= 0;
 
         if (activa) {
           tieneInscripcionActiva = true;
@@ -91,9 +92,6 @@ class UneteAhoraService {
         return {
           ...inscripcion,
           activa: activa,
-          dias_restantes: Math.ceil(
-            (vencimiento - hoy) / (1000 * 60 * 60 * 24),
-          ),
         };
       });
 
@@ -166,14 +164,18 @@ class UneteAhoraService {
       }
 
       const personaExistente = await client.query(
-        `SELECT id, estado FROM personas WHERE ci = $1`,
+        // Los empleados tienen su persona en estado 1: no son clientes eliminados
+        `SELECT p.id, p.estado,
+                EXISTS (SELECT 1 FROM empleados e
+                        WHERE e.persona_id = p.id AND e.estado IN (0, 1)) AS es_empleado
+         FROM personas p WHERE p.ci = $1`,
         [data.ci],
       );
 
       if (personaExistente.rows.length > 0) {
         const persona = personaExistente.rows[0];
 
-        if (persona.estado === 1) {
+        if (persona.estado === 1 && !persona.es_empleado) {
           // Sin login solo se reactiva: los datos de una persona que ya existe
           // los cambia recepción, no quien conozca su CI.
           await client.query(`UPDATE personas SET estado = 0 WHERE id = $1`, [

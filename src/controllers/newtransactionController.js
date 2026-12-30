@@ -153,7 +153,7 @@ exports.openCashRegister = async (req, res) => {
     res.status(201).json(result);
   } catch (error) {
     console.error("Error in openCashRegister:", error);
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 };
 
@@ -184,6 +184,6 @@ exports.closeCashRegister = async (req, res) => {
     res.status(200).json(result);
   } catch (error) {
     console.error("Error in closeCashRegister:", error);
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 };
