@@ -1,4 +1,5 @@
 const employeeService = require("../services/employeeService");
+const { DISCIPLINAS } = require("../utils/disciplinas");
 
 // ============================================
 // HELPER: Serializa errores de Postgres a mensajes legibles
@@ -13,6 +14,10 @@ function buildErrorResponse(error) {
     constraint: error.constraint,
     column: error.column,
   });
+
+  if (error.statusCode) {
+    return { status: error.statusCode, message: error.message };
+  }
 
   if (error.code === "23503") {
     // Foreign key violation
@@ -116,6 +121,7 @@ const CARGOS = [
   "entrenador",
   "limpieza",
   "lactobar",
+  ...DISCIPLINAS,
 ];
 
 exports.createEmployee = async (req, res) => {

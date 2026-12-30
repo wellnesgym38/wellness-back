@@ -6,6 +6,7 @@ const servicesController = require("../controllers/servicesController");
 router.get("/", servicesController.getAllServices);
 router.get("/sucursales", servicesController.getSucursales);
 router.get("/types", servicesController.getServiceTypes);
+router.get("/coaches", servicesController.getCoaches);
 router.post("/types", servicesController.createServiceType);
 router.post("/", servicesController.createService);
 router.put("/:id", servicesController.updateService);

@@ -122,6 +122,31 @@ class PlanesService {
             ),
             '[]'::json
           ) AS sucursales,
+          s.clases_por_semana AS "clasesPorSemana",
+          -- Horarios por coach que se muestran en la web
+          COALESCE(
+            (
+              SELECT json_agg(
+                json_build_object(
+                  'id', hc.id,
+                  'coachId', hc.empleado_id,
+                  'coach', CONCAT(p.nombres, ' ', p.apellidos),
+                  'sucursal', suc.nombre,
+                  'dia', hc.dia_semana,
+                  'inicio', TO_CHAR(hc.hora_inicio, 'HH24:MI'),
+                  'fin', TO_CHAR(hc.hora_fin, 'HH24:MI')
+                ) ORDER BY p.nombres, p.apellidos, hc.dia_semana, hc.hora_inicio
+              )
+              FROM horarios_coach hc
+              INNER JOIN empleados e ON e.id = hc.empleado_id AND e.estado = 1
+              INNER JOIN personas p ON p.id = e.persona_id
+              INNER JOIN sucursales suc ON suc.id = hc.sucursal_id AND suc.estado = 1
+              WHERE hc.servicio_id = s.id
+                AND hc.estado = 1
+                AND s.clases_por_semana IS NOT NULL
+            ),
+            '[]'::json
+          ) AS "horariosCoach",
           (COUNT(hs.id) > 0) AS "hasTimeRange",
           MIN(hs.hora_inicio)::text AS "startTime",
           MAX(hs.hora_fin)::text AS "endTime",

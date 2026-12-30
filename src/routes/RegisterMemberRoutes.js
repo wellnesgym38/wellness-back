@@ -9,6 +9,9 @@ router.param("cajaId", paramCaja);
 // Obtener servicios por sucursal
 router.get("/services/sucursal/:sucursalId", RegisterMemberController.getServicesByBranch);
 
+// Horarios de coach con cupos libres (pilates, natación...)
+router.get("/services/:servicioId/horarios-coach", RegisterMemberController.getHorariosCoach);
+
 // Buscar personas
 router.get("/people/search", RegisterMemberController.searchPeople);
 

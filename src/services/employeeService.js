@@ -1,6 +1,8 @@
 // src/services/employeeService.js
 const { query, pool } = require("../../db");
 const bcrypt = require("bcrypt");
+const { DISCIPLINAS } = require("../utils/disciplinas");
+const { soltarCoach } = require("./horariosCoachService");
 
 // ============================================
 // SUCURSALES
@@ -251,6 +253,11 @@ exports.updateEmployee = async (id, employeeData) => {
 
     const personaId = empleadoResult.rows[0].persona_id;
 
+    // Si deja de ser coach, sus clases no pueden quedar con clientes
+    if (!DISCIPLINAS.includes(cargo)) {
+      await soltarCoach(client, id, { quitarHorarios: true });
+    }
+
     await client.query(
       `UPDATE personas SET nombres = $1, apellidos = $2, ci = $3, telefono = $4 
        WHERE id = $5`,
@@ -360,6 +367,7 @@ exports.deleteEmployee = async (id) => {
 
   try {
     await client.query("BEGIN");
+    await soltarCoach(client, id, { quitarHorarios: true });
 
     const result = await client.query(
       "UPDATE empleados SET estado = 2 WHERE id = $1 RETURNING id",
@@ -393,16 +401,29 @@ exports.deleteEmployee = async (id) => {
 // TOGGLE EMPLOYEE STATUS
 // ============================================
 exports.toggleEmployeeStatus = async (id) => {
-  const result = await query(
-    `UPDATE empleados 
-     SET estado = CASE WHEN estado = 1 THEN 0 ELSE 1 END 
-     WHERE id = $1 AND estado IN (0, 1)
-     RETURNING id, estado`,
-    [id]
-  );
-
-  if (result.rows.length === 0) {
-    throw new Error("Empleado no encontrado");
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(
+      `UPDATE empleados 
+       SET estado = CASE WHEN estado = 1 THEN 0 ELSE 1 END 
+       WHERE id = $1 AND estado IN (0, 1)
+       RETURNING id, estado`,
+      [id]
+    );
+    if (result.rows.length === 0) {
+      throw new Error("Empleado no encontrado");
+    }
+    // Inactivo: sus horarios se conservan, pero no puede dejar clientes sin coach
+    if (result.rows[0].estado === 0) {
+      await soltarCoach(client, id, { quitarHorarios: false });
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
   }
 
   const updatedEmployee = await exports.getEmployeeById(id);

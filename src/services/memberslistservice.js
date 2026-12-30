@@ -1,6 +1,11 @@
 // server/services/memberslistservice.js
 const { query, pool } = require("../../db");
 const { hoyLaPaz } = require("../utils/fechas");
+const {
+  bloquearCupos,
+  comprobarCupo,
+  sqlTextoHorario,
+} = require("./horariosCoachService");
 
 const errorHttp = (statusCode, message) =>
   Object.assign(new Error(message), { statusCode });
@@ -325,6 +330,7 @@ const getMembers = async (
           c.sucursal_id,
           c.servicio_nombre,
           c.ingresos_disponibles,
+          ${sqlTextoHorario("c.inscripcion_id")} AS horario,
           TO_CHAR(c.fecha_inicio, 'YYYY-MM-DD') AS fecha_inicio,
           TO_CHAR(c.fecha_vencimiento, 'YYYY-MM-DD') AS fecha_vencimiento,
           CASE WHEN c.es_activa THEN 'active' ELSE 'inactive' END AS servicio_status,
@@ -353,6 +359,7 @@ const getMembers = async (
         expirationDate: svc.fecha_vencimiento,
         status: svc.servicio_status,
         ingresos_disponibles: svc.ingresos_disponibles,
+        horario: svc.horario,
       });
     });
 
@@ -463,6 +470,7 @@ const getAllMembers = async (
         c.sucursal_name,
         c.servicio_nombre,
         c.ingresos_disponibles,
+        ${sqlTextoHorario("c.inscripcion_id")} AS horario,
         TO_CHAR(c.fecha_inicio, 'YYYY-MM-DD') AS fecha_inicio,
         TO_CHAR(c.fecha_vencimiento, 'YYYY-MM-DD') AS fecha_vencimiento,
         CASE WHEN c.es_activa THEN 'active' ELSE 'inactive' END AS servicio_status,
@@ -519,6 +527,7 @@ const getAllMembers = async (
           expirationDate: row.fecha_vencimiento,
           status: row.servicio_status,
           ingresos_disponibles: row.ingresos_disponibles,
+          horario: row.horario,
         });
       }
     });
@@ -637,6 +646,7 @@ const updateInscriptionDates = async (
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await bloquearCupos(client);
 
     // 1) Buscar la inscripción (activa o no)
     const findResult = await client.query(
@@ -734,6 +744,9 @@ const updateInscriptionDates = async (
       [startDate, expirationDate, filas, hoyLaPaz()]
     );
     const updated = result.rows.find((r) => r.id === inscripcion.id);
+
+    // Clases con coach: en las fechas nuevas también debe haber cupo
+    for (const id of filas) await comprobarCupo(client, id);
 
     // 3) Registrar movimiento (auditoría) con el motivo
     const descripcion = [

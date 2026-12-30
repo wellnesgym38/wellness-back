@@ -1,4 +1,5 @@
 const servicesService = require("../services/servicesService");
+const horariosCoachService = require("../services/horariosCoachService");
 
 const getAllServices = async (req, res) => {
   try {
@@ -6,7 +7,7 @@ const getAllServices = async (req, res) => {
     res.json(services);
   } catch (error) {
     console.error("Error en getAllServices:", error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Error interno del servidor",
     });
@@ -19,7 +20,7 @@ const getSucursales = async (req, res) => {
     res.json(sucursales);
   } catch (error) {
     console.error("Error en getSucursales:", error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Error interno del servidor",
     });
@@ -32,10 +33,19 @@ const getServiceTypes = async (req, res) => {
     res.json(types);
   } catch (error) {
     console.error("Error en getServiceTypes:", error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Error interno del servidor",
     });
+  }
+};
+
+const getCoaches = async (req, res) => {
+  try {
+    res.json(await horariosCoachService.listarCoaches());
+  } catch (error) {
+    console.error("Error en getCoaches:", error);
+    res.status(500).json({ success: false, message: error.message });
   }
 };
 
@@ -54,7 +64,7 @@ const createServiceType = async (req, res) => {
     res.status(201).json(newType);
   } catch (error) {
     console.error("Error en createServiceType:", error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Error interno del servidor",
     });
@@ -81,6 +91,9 @@ const createService = async (req, res) => {
       specificDays,
       requiredPeopleEnabled,
       requiredPeople,
+      clasesPorSemana,
+      cupoHorario,
+      horariosCoach,
     } = req.body;
 
     if (
@@ -172,12 +185,15 @@ const createService = async (req, res) => {
       specificDays,
       requiredPeopleEnabled,
       requiredPeople,
+      clasesPorSemana,
+      cupoHorario,
+      horariosCoach,
     });
 
     res.status(201).json(newService);
   } catch (error) {
     console.error("Error en createService:", error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Error interno del servidor",
     });
@@ -205,6 +221,9 @@ const updateService = async (req, res) => {
       specificDays,
       requiredPeopleEnabled,
       requiredPeople,
+      clasesPorSemana,
+      cupoHorario,
+      horariosCoach,
     } = req.body;
 
     if (
@@ -296,12 +315,15 @@ const updateService = async (req, res) => {
       specificDays,
       requiredPeopleEnabled,
       requiredPeople,
+      clasesPorSemana,
+      cupoHorario,
+      horariosCoach,
     });
 
     res.json(updatedService);
   } catch (error) {
     console.error("Error en updateService:", error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Error interno del servidor",
     });
@@ -315,7 +337,7 @@ const deleteService = async (req, res) => {
     res.json({ success: true, message: "Servicio eliminado correctamente" });
   } catch (error) {
     console.error("Error en deleteService:", error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Error interno del servidor",
     });
@@ -329,7 +351,7 @@ const toggleServiceStatus = async (req, res) => {
     res.json(updatedService);
   } catch (error) {
     console.error("Error en toggleServiceStatus:", error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Error interno del servidor",
     });
@@ -340,6 +362,7 @@ module.exports = {
   getAllServices,
   getSucursales,
   getServiceTypes,
+  getCoaches,
   createServiceType,
   createService,
   updateService,

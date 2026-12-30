@@ -6,6 +6,7 @@ const {
 } = require("../utils/cajaMovimientos");
 const { ahoraLaPaz, hoyLaPaz } = require("../utils/fechas");
 const { validarVigenciaCupon } = require("../utils/cupones");
+const horariosCoach = require("./horariosCoachService");
 
 // ============================================
 // CONVENCIÓN DE ESTADOS POR TABLA (verificado en BD)
@@ -104,6 +105,23 @@ function validarRangoFechas(inicio, fin) {
 }
 
 // ============================================
+// HORARIOS DE COACH CON CUPOS LIBRES
+// ============================================
+exports.getHorariosCoach = async ({ servicioId, sucursalId, inicio, fin, personas }) => {
+  validarRangoFechas(inicio, fin);
+  return horariosCoach.disponibilidad({
+    servicioId: Number(servicioId),
+    sucursalId: Number(sucursalId),
+    desde: inicio,
+    hasta: fin,
+    personaIds: String(personas || "")
+      .split(",")
+      .map(Number)
+      .filter((id) => Number.isInteger(id) && id > 0),
+  });
+};
+
+// ============================================
 // SERVICIOS POR SUCURSAL
 // ============================================
 exports.getServicesByBranch = async (sucursalId) => {
@@ -111,6 +129,7 @@ exports.getServicesByBranch = async (sucursalId) => {
     `
     SELECT s.id, s.nombre, s.precio, s.numero_ingresos, s.estado, s.multisucursal,
            s.tipo_duracion, s.cantidad_duracion, s.cantidad_personas,
+           s.clases_por_semana, s.cupo_horario,
            ts.nombre AS tipo_servicio
     FROM servicios s
     INNER JOIN servicio_sucursal ss ON s.id = ss.servicio_id
@@ -495,6 +514,7 @@ exports.registerMember = async (registrationData) => {
         SELECT s.id, s.nombre, s.precio, s.numero_ingresos, s.multisucursal,
                s.tipo_duracion, s.cantidad_duracion, s.cantidad_personas,
                s.tipo_servicio_id, ts.nombre AS tipo_servicio,
+               s.clases_por_semana,
                ss.sucursal_id, ss.disponible
         FROM servicios s
         INNER JOIN servicio_sucursal ss ON s.id = ss.servicio_id
@@ -737,6 +757,23 @@ exports.registerMember = async (registrationData) => {
     // ============================================
     const inscripcionesMap = {};
     const hoyYMDStr = hoyYMD();
+    const conHorario = [];
+
+    // Clases con coach: validar los horarios elegidos y cerrar el paso a otra
+    // venta hasta terminar, para no pasarse del cupo
+    const serviciosCoach = [
+      ...new Set(acciones.map((a) => a.servicio)),
+    ].filter((s) => s.clases_por_semana);
+    if (serviciosCoach.length > 0) {
+      await horariosCoach.bloquearCupos(client);
+      for (const servicio of serviciosCoach) {
+        servicio.horariosElegidos = await horariosCoach.validarElegidos(
+          client,
+          servicio,
+          registrationData.sucursalId
+        );
+      }
+    }
 
     for (const accion of acciones) {
       const {
@@ -795,6 +832,15 @@ exports.registerMember = async (registrationData) => {
         ]
       );
 
+      if (servicio.horariosElegidos) {
+        await horariosCoach.guardarElegidos(
+          client,
+          ins.rows[0].id,
+          servicio.horariosElegidos
+        );
+        conHorario.push(ins.rows[0].id);
+      }
+
       if (personaId !== null) {
         inscripcionesMap[`${servicio.servicioId}:${personaId}`] =
           ins.rows[0].id;
@@ -835,6 +881,11 @@ exports.registerMember = async (registrationData) => {
           );
         }
       }
+    }
+
+    // Con todos ya anotados: si alguno no cabe, se deshace toda la venta
+    for (const inscripcionId of conHorario) {
+      await horariosCoach.comprobarCupo(client, inscripcionId);
     }
 
     // ============================================

@@ -15,6 +15,27 @@ exports.getServicesByBranch = async (req, res) => {
 };
 
 // ============================================
+// HORARIOS DE COACH CON CUPOS LIBRES
+// ============================================
+exports.getHorariosCoach = async (req, res) => {
+  try {
+    const { sucursalId, inicio, fin, personas } = req.query;
+    const { servicioId } = req.params;
+    if (!/^\d+$/.test(servicioId) || !/^\d+$/.test(String(sucursalId))) {
+      return res.status(400).json({ message: "Servicio o sucursal inválidos" });
+    }
+    res.json(
+      await RegisterMemberService.getHorariosCoach({
+        servicioId, sucursalId, inicio, fin, personas,
+      })
+    );
+  } catch (error) {
+    console.error("Error in getHorariosCoach:", error);
+    res.status(error.statusCode || 500).json({ message: error.message });
+  }
+};
+
+// ============================================
 // BUSCAR PERSONAS
 // ============================================
 exports.searchPeople = async (req, res) => {
@@ -121,6 +142,10 @@ exports.registerMember = async (req, res) => {
 
     if (error.code === "POSIBLE_DUPLICADO") {
       return res.status(409).json({ code: error.code, message: error.message, duplicados: error.duplicados });
+    }
+
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ message: error.message });
     }
 
     if (error.message === "La persona ya existe") {

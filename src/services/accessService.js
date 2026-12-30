@@ -1,5 +1,6 @@
 const { query, pool } = require("../../db");
 const { ahoraLaPaz, hoyLaPaz } = require("../utils/fechas");
+const { horariosDeInscripcion, claseDeAhora } = require("./horariosCoachService");
 
 // ============================================
 // HELPER: DÍA DE LA SEMANA EN BD (1=Lunes, 7=Domingo)
@@ -743,7 +744,8 @@ const checkPagosPendientes = async (personId) => {
 const motivoYaIngreso = (previo) =>
   `Ya se ingresó una vez hoy a ${previo.sucursal_nombre} con esta inscripción`;
 
-const checkYaIngresóHoy = async (inscripcionId, db = { query }) => {
+// desde: "HH:MM" en clases con coach (se ingresa una vez por clase, no por día)
+const checkYaIngresóHoy = async (inscripcionId, db = { query }, desde = "00:00") => {
   const result = await db.query(
     `
     SELECT 
@@ -769,11 +771,11 @@ const checkYaIngresóHoy = async (inscripcionId, db = { query }) => {
       )
       AND ra.tipo_persona = 'cliente'
       AND ra.estado = 'exitoso'
-      AND ra.fecha >= TIMEZONE('America/La_Paz', NOW())::date AND ra.fecha < TIMEZONE('America/La_Paz', NOW())::date + 1
+      AND ra.fecha >= TIMEZONE('America/La_Paz', NOW())::date + $2::time AND ra.fecha < TIMEZONE('America/La_Paz', NOW())::date + 1
     ORDER BY ra.fecha DESC
     LIMIT 1
     `,
-    [inscripcionId]
+    [inscripcionId, desde]
   );
 
   if (result.rows.length === 0) return null;
@@ -828,11 +830,19 @@ exports.registerClientAccess = async (
     [personId, serviceId, branchId]
   );
 
-  const [client, ingresoPrevioHoy, horariosServicio] = await Promise.all([
-    inscripcionPromesa,
-    ingresoPrevioPromesa,
-    horariosPromesa,
-  ]);
+  const [client, ingresoPrevioHoy, horariosServicio, horariosCliente] =
+    await Promise.all([
+      inscripcionPromesa,
+      ingresoPrevioPromesa,
+      horariosPromesa,
+      horariosDeInscripcion(serviceId),
+    ]);
+
+  // Clases con coach: solo en los horarios que eligió el cliente
+  const clase =
+    horariosCliente.length > 0
+      ? claseDeAhora(horariosCliente, ahoraLaPaz())
+      : null;
 
   const insertLogAndReturn = async ({
     inscripcionId,
@@ -944,8 +954,13 @@ exports.registerClientAccess = async (
     };
   }
 
+  if (clase && !clase.valid) return denegar(clase.reason);
+
   if (!isUnlimitedService) {
-    const ingresoPrevio = ingresoPrevioHoy;
+    const ingresoPrevio =
+      ingresoPrevioHoy && clase
+        ? await checkYaIngresóHoy(serviceId, undefined, clase.desde)
+        : ingresoPrevioHoy;
 
     if (ingresoPrevio) {
       const motivo = motivoYaIngreso(ingresoPrevio);
@@ -971,11 +986,13 @@ exports.registerClientAccess = async (
   // Hora de La Paz calculada aquí (antes era otra consulta a la base)
   const ahora = ahoraLaPaz();
 
-  const validacionHorario = await validarHorarioServicio(
-    inscription.servicio_real_id,
-    ahora,
-    horariosServicio
-  );
+  const validacionHorario = clase
+    ? clase
+    : await validarHorarioServicio(
+        inscription.servicio_real_id,
+        ahora,
+        horariosServicio
+      );
 
   if (!validacionHorario.valid) {
     const detalle = `Acceso denegado - ${validacionHorario.reason} (Servicio: ${inscription.servicio_nombre})`;
@@ -1019,7 +1036,7 @@ exports.registerClientAccess = async (
         personId,
       ]);
 
-      const previo = await checkYaIngresóHoy(serviceId, cliente);
+      const previo = await checkYaIngresóHoy(serviceId, cliente, clase?.desde);
       if (previo) {
         rechazo = motivoYaIngreso(previo);
       } else {

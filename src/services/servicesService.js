@@ -1,4 +1,45 @@
 const { query, pool } = require("../../db");
+const {
+  disciplinaDeTipo,
+  normalizarConfiguracion,
+  guardarHorarios,
+  horariosDeServicios,
+} = require("./horariosCoachService");
+
+const errorHttp = (statusCode, message) =>
+  Object.assign(new Error(message), { statusCode });
+
+// Pilates, hidrogimnasia, hidroterapia y natación: horarios por coach.
+// Devuelve null para los demás tipos de servicio.
+const configuracionCoach = async (db, serviceData, multisucursal, personas) => {
+  const tipo = await db.query(`SELECT nombre FROM tipos_servicio WHERE id = $1`, [
+    serviceData.serviceType || null,
+  ]);
+  if (!disciplinaDeTipo(tipo.rows[0]?.nombre)) return null;
+  if (multisucursal) {
+    throw errorHttp(
+      400,
+      "Un servicio con horarios por coach no puede ser multisucursal: cada clase es en una sucursal"
+    );
+  }
+  if (personas < 1) {
+    throw errorHttp(400, "Este servicio necesita al menos 1 persona por inscripción");
+  }
+  const config = normalizarConfiguracion(serviceData);
+  if (personas > config.cupo) {
+    throw errorHttp(400, "El cupo por horario es menor que las personas del plan");
+  }
+  return config;
+};
+
+// Agrega los horarios por coach (con sus inscritos) a cada servicio
+const conHorariosCoach = async (servicios) => {
+  const horarios = await horariosDeServicios(servicios.map((s) => Number(s.id)));
+  return servicios.map((s) => ({
+    ...s,
+    horariosCoach: horarios.get(Number(s.id)) || [],
+  }));
+};
 
 // ============================================
 // HELPERS
@@ -52,6 +93,8 @@ const getAllServices = async () => {
       s.tipo_duracion AS "tipoDuracion",
       s.cantidad_duracion AS "cantidadDuracion",
       s.cantidad_personas AS "requiredPeople",
+      s.clases_por_semana AS "clasesPorSemana",
+      s.cupo_horario AS "cupoHorario",
       (s.estado = 1) AS "isActive",
       s.tipo_servicio_id::text AS "serviceType",
       COALESCE(
@@ -82,14 +125,15 @@ const getAllServices = async () => {
     WHERE s.estado IN (0, 1)
     GROUP BY s.id, s.nombre, s.descripcion, s.precio, s.numero_ingresos, 
              s.multisucursal, s.tipo_duracion, s.cantidad_duracion, 
-             s.cantidad_personas, s.estado, s.tipo_servicio_id
+             s.cantidad_personas, s.estado, s.tipo_servicio_id,
+             s.clases_por_semana, s.cupo_horario
     ORDER BY s.nombre;
   `;
 
   const result = await query(sql);
 
   // Transformar specificDaysRaw (int[]) a specificDays (string[])
-  return result.rows.map((row) => {
+  return conHorariosCoach(result.rows.map((row) => {
     const { specificDaysRaw, ...rest } = row;
     return {
       ...rest,
@@ -97,7 +141,7 @@ const getAllServices = async () => {
         .map((d) => DAY_MAP_REVERSE[d])
         .filter(Boolean),
     };
-  });
+  }));
 };
 
 // ============================================
@@ -124,6 +168,13 @@ const getServiceTypes = async () => {
 // CREATE SERVICE TYPE
 // ============================================
 const createServiceType = async (name) => {
+  const disciplina = disciplinaDeTipo(name);
+  if (disciplina) {
+    const igual = (await getServiceTypes()).find(
+      (t) => disciplinaDeTipo(t.name) === disciplina
+    );
+    if (igual) throw errorHttp(409, `Ya existe el tipo "${igual.name}"`);
+  }
   const result = await query(
     `INSERT INTO tipos_servicio (nombre, estado) VALUES ($1, 1)
      RETURNING id::text, nombre AS name`,
@@ -166,6 +217,9 @@ const createService = async (serviceData) => {
       requiredPeopleEnabled,
       requiredPeople
     );
+    const coach = await configuracionCoach(
+      client, serviceData, multisucursal, requiredPeopleValue
+    );
 
     // Insertar servicio
     const serviceResult = await client.query(
@@ -205,8 +259,10 @@ const createService = async (serviceData) => {
       );
     }
 
+    if (coach) await guardarHorarios(client, serviceId, sucursales, coach);
+
     // Insertar horarios si aplica
-    if (hasTimeRange && startTime && endTime) {
+    if (!coach && hasTimeRange && startTime && endTime) {
       // Si tiene días específicos, crear un horario por cada día
       if (hasSpecificDays && specificDays && specificDays.length > 0) {
         for (const dayId of specificDays) {
@@ -245,7 +301,10 @@ const createService = async (serviceData) => {
     newService.specificDays = hasSpecificDays ? specificDays : [];
     newService.requiredPeopleEnabled = requiredPeopleEnabled || false;
 
-    return newService;
+    newService.clasesPorSemana = coach?.clases ?? null;
+    newService.cupoHorario = coach?.cupo ?? null;
+
+    return (await conHorariosCoach([newService]))[0];
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -287,6 +346,9 @@ const updateService = async (id, serviceData) => {
     const requiredPeopleValue = normalizeRequiredPeople(
       requiredPeopleEnabled,
       requiredPeople
+    );
+    const coach = await configuracionCoach(
+      client, serviceData, multisucursal, requiredPeopleValue
     );
 
     // Actualizar servicio
@@ -355,14 +417,19 @@ const updateService = async (id, serviceData) => {
     // ============================================
     // ACTUALIZAR HORARIOS
     // ============================================
-    // Eliminar horarios existentes
-    await client.query(
-      `DELETE FROM horarios_servicio WHERE servicio_id = $1`,
-      [id]
-    );
+    await guardarHorarios(client, id, sucursales, coach);
+
+    // En clases con coach el horario general queda como estaba: vale para los
+    // inscritos de antes, que no eligieron horario
+    if (!coach) {
+      await client.query(
+        `DELETE FROM horarios_servicio WHERE servicio_id = $1`,
+        [id]
+      );
+    }
 
     // Insertar nuevos horarios si aplica
-    if (hasTimeRange && startTime && endTime) {
+    if (!coach && hasTimeRange && startTime && endTime) {
       if (hasSpecificDays && specificDays && specificDays.length > 0) {
         for (const dayId of specificDays) {
           const diaNum = DAY_MAP[dayId];
@@ -399,7 +466,10 @@ const updateService = async (id, serviceData) => {
     updatedService.specificDays = hasSpecificDays ? specificDays : [];
     updatedService.requiredPeopleEnabled = requiredPeopleEnabled || false;
 
-    return updatedService;
+    updatedService.clasesPorSemana = coach?.clases ?? null;
+    updatedService.cupoHorario = coach?.cupo ?? null;
+
+    return (await conHorariosCoach([updatedService]))[0];
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -427,6 +497,7 @@ const toggleServiceStatus = async (id) => {
                numero_ingresos AS "maxEntries", multisucursal, 
                tipo_duracion AS "tipoDuracion", cantidad_duracion AS "cantidadDuracion",
                cantidad_personas AS "requiredPeople", estado = 1 AS "isActive",
+               clases_por_semana AS "clasesPorSemana", cupo_horario AS "cupoHorario",
                tipo_servicio_id::text AS "serviceType"`,
     [id]
   );
@@ -480,7 +551,7 @@ const toggleServiceStatus = async (id) => {
   service.requiredPeopleEnabled =
     service.requiredPeople !== null && service.requiredPeople !== undefined;
 
-  return service;
+  return (await conHorariosCoach([service]))[0];
 };
 
 module.exports = {
