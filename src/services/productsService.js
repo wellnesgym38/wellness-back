@@ -243,8 +243,9 @@ const updateProduct = async (id, data) => {
 
     const imagenBuffer = dataUrlToBuffer(imagen);
 
-    // Si llega la URL de la imagen actual, la imagen no cambió
-    if (imagen !== undefined && imagen !== null && !esUrlDeImagen(imagen)) {
+    // Sin el campo, o con la URL de la imagen actual: la imagen no cambió.
+    // null: se quitó la foto. Cualquier otro valor: foto nueva.
+    if (imagen !== undefined && !esUrlDeImagen(imagen)) {
       await client.query(
         `UPDATE productos 
          SET nombre = $1, precio_venta = $2, precio_compra = $3, codigo = $4, imagen = $5, landing = $6
