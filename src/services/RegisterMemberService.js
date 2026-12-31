@@ -477,7 +477,7 @@ exports.registerMember = async (registrationData) => {
 
       if (!personaId) {
         const existing = await client.query(
-          `SELECT id FROM personas WHERE ci = $1 AND estado = $2`,
+          `SELECT id FROM personas WHERE UPPER(ci) = UPPER($1) AND estado = $2`,
           [p.ci, ESTADO.personas]
         );
 
@@ -1277,7 +1277,7 @@ async function insertarOReactivarPersona(client, datos) {
             EXISTS (SELECT 1 FROM empleados e
                     WHERE e.persona_id = p.id AND e.estado IN (0, 1)) AS es_empleado
      FROM personas p
-     WHERE p.ci = $1 AND p.estado <> $2`,
+     WHERE UPPER(p.ci) = UPPER($1) AND p.estado <> $2`,
     [ci, ESTADO.personas]
   );
   const columnas = "id, nombres, apellidos, ci, telefono, fecha_nacimiento";

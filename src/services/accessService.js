@@ -1,10 +1,13 @@
 const { query, pool } = require("../../db");
-const { ahoraLaPaz, hoyLaPaz } = require("../utils/fechas");
+const { ahoraLaPaz, hoyLaPaz, diasEntre } = require("../utils/fechas");
 const { horariosDeInscripcion, claseDeAhora } = require("./horariosCoachService");
 
 // ============================================
 // HELPER: DÍA DE LA SEMANA EN BD (1=Lunes, 7=Domingo)
 // ============================================
+// Desde cuántos días antes se avisa que la membresía vence
+const DIAS_AVISO_VENCIMIENTO = 2;
+
 const getDiaSemanaBD = (date) => {
   const jsDay = date.getDay();
   return jsDay === 0 ? 7 : jsDay;
@@ -1109,6 +1112,11 @@ exports.registerClientAccess = async (
 
   const pagoPendiente = await pagoPendientePromesa;
 
+  // Aviso naranja en recepción: vence hoy, mañana o en 2 días
+  const diasRestantes = inscription.vencimiento_ymd
+    ? diasEntre(hoyLaPaz(), inscription.vencimiento_ymd)
+    : null;
+
   return {
     success: true,
     message: `Acceso registrado para ${inscription.servicio_nombre}`,
@@ -1123,6 +1131,16 @@ exports.registerClientAccess = async (
           servicioNombre: pagoPendiente.servicio_nombre,
         }
       : null,
+    porVencer:
+      diasRestantes !== null &&
+      diasRestantes >= 0 &&
+      diasRestantes <= DIAS_AVISO_VENCIMIENTO
+        ? {
+            dias: diasRestantes,
+            fechaVencimiento: inscription.vencimiento_ymd,
+            servicioNombre: inscription.servicio_nombre,
+          }
+        : null,
     log,
   };
 };
@@ -1973,6 +1991,7 @@ exports.registerAccessByFingerprint = async (ci, branchId, userId) => {
       message: result.message,
       tieneDeuda: !!result.tieneDeuda,
       deudaInfo: result.deudaInfo || null,
+      porVencer: result.porVencer || null,
       remainingVisits: result.remainingVisits ?? null,
       log: result.log || null,
       memberName,

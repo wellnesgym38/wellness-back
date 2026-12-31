@@ -33,6 +33,9 @@ const inicioSemana = (s) => {
   return aTexto(d);
 };
 
+// Días de calendario de "a" hasta "b" (negativo si b ya pasó)
+const diasEntre = (a, b) => Math.round((aFecha(b) - aFecha(a)) / 86400000);
+
 const inicioMes = (s) => `${String(s).slice(0, 7)}-01`;
 
 const finMes = (s) => {
@@ -67,6 +70,7 @@ module.exports = {
   hoyLaPaz,
   ahoraLaPaz,
   sumarDias,
+  diasEntre,
   inicioSemana,
   inicioMes,
   finMes,

@@ -550,7 +550,7 @@ const editMember = async (id, nombres, apellidos, ci, phone, usuario) => {
     // El CI es único también entre eliminados y empleados
     const checkCiQuery = `
       SELECT id, nombres, apellidos, ci, telefono, fecha_nacimiento, estado
-      FROM personas WHERE ci = $1 AND id != $2
+      FROM personas WHERE UPPER(ci) = UPPER($1) AND id != $2
     `;
     const ciResult = await query(checkCiQuery, [ci, id]);
 

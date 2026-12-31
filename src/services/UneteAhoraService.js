@@ -11,7 +11,7 @@ class UneteAhoraService {
       const personaResult = await query(
         `SELECT p.id, p.nombres, p.apellidos, p.ci, p.telefono, p.fecha_nacimiento
          FROM personas p
-         WHERE p.ci = $1 AND p.estado != 1`,
+         WHERE UPPER(p.ci) = UPPER($1) AND p.estado != 1`,
         [ci],
       );
 
@@ -168,7 +168,7 @@ class UneteAhoraService {
         `SELECT p.id, p.estado,
                 EXISTS (SELECT 1 FROM empleados e
                         WHERE e.persona_id = p.id AND e.estado IN (0, 1)) AS es_empleado
-         FROM personas p WHERE p.ci = $1`,
+         FROM personas p WHERE UPPER(p.ci) = UPPER($1)`,
         [data.ci],
       );
 
